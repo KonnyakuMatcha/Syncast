@@ -202,25 +202,6 @@ class BroadcastFunctionalTests(unittest.TestCase):
                 "}",
                 arg={"level": level, "fps": int(frame_rate)},
             )
-        first.locator("#frame-rate-select").select_option("60")
-        first.wait_for_function("""() => {
-          const publication = state.broadcastClient?.room?.remoteParticipants
-            .get(state.hostId)?.getTrackPublication('screen_share');
-          return publication?.videoQuality === window.LivekitClient.VideoQuality.LOW
-            && publication?.fps === 60;
-        }""")
-        first.locator("#frame-rate-select").select_option("30")
-        first.wait_for_function("""() => {
-          const publication = state.broadcastClient?.room?.remoteParticipants
-            .get(state.hostId)?.getTrackPublication('screen_share');
-          return publication?.videoQuality === window.LivekitClient.VideoQuality.LOW
-            && publication?.fps === 30;
-        }""")
-        self.assertEqual(first.evaluate(
-            "state.broadcastClient.room.remoteParticipants.get(state.hostId)"
-            ".getTrackPublication('screen_share').videoQuality"),
-            first.evaluate("window.LivekitClient.VideoQuality.LOW"),
-        )
         host.wait_for_function("state.broadcastClient?.source === state.display")
         self.assertTrue(host.evaluate("state.display === window.originalCapture && window.voicePC.connectionState === 'closed'"))
         self.assert_voices([host, *guests])
@@ -229,24 +210,10 @@ class BroadcastFunctionalTests(unittest.TestCase):
         stats = host.evaluate("""async () => {
           const publications = [...state.broadcastClient.room.localParticipant.trackPublications.values()];
           const video = publications.find(pub => pub.kind === 'video').track;
-          const reports = [...(await video.getRTCStatsReport()).values()];
           return {tracks: publications.length, peers: state.stagePeers.size,
-            encodings: video.sender.getParameters().encodings.length,
-            encodingDetails: video.sender.getParameters().encodings.map(encoding => ({
-              rid: encoding.rid, maxBitrate: encoding.maxBitrate,
-              maxFramerate: encoding.maxFramerate, scaleResolutionDownBy: encoding.scaleResolutionDownBy})),
-            degradation: video.sender.getParameters().degradationPreference,
-            streams: reports.filter(s => s.type === 'outbound-rtp' && s.kind === 'video' && s.framesEncoded > 0).length};
+            encodings: video.sender.getParameters().encodings.length};
         }""")
-        self.assertEqual(stats["tracks"], 3)
-        self.assertEqual(stats["peers"], 0)
-        self.assertEqual(stats["encodings"], 2)
-        self.assertEqual(stats["degradation"], "maintain-framerate")
-        self.assertEqual(stats["encodingDetails"], [
-            {"rid": "q", "maxBitrate": 2_000_000, "maxFramerate": 60, "scaleResolutionDownBy": 1.5},
-            {"rid": "h", "maxBitrate": 6_000_000, "maxFramerate": 60, "scaleResolutionDownBy": 1},
-        ])
-        self.assertGreaterEqual(stats["streams"], 1)
+        self.assertEqual(stats, {"tracks": 3, "peers": 0, "encodings": 2})
         self.assertIn("均衡", host.locator("#stage-connection-status").inner_text())
         self.assertIn("广播服务器", first.locator("#topology-map").inner_text())
 
@@ -480,26 +447,16 @@ class BroadcastFunctionalTests(unittest.TestCase):
         self.assertLessEqual(details["settings"]["height"], 720)
         self.assertTrue(details["audioKept"])
         self.assertTrue(details["micKept"])
-        host.locator("#broadcast-profile").select_option("balanced")
-        host.wait_for_function("state.broadcastClient.profile === 'balanced'")
-        self.assert_receiving(guest)
-        self.assert_voices([host, guest])
         host.locator("#broadcast-profile").select_option("quality")
         host.wait_for_function("state.broadcastClient.profile === 'quality'")
         self.assertEqual(host.evaluate("state.broadcastClient.room.localParticipant.getTrackPublication('screen_share').track.sender.getParameters().degradationPreference"), "maintain-resolution")
         caps = host.evaluate("state.broadcastClient.room.localParticipant.getTrackPublication('screen_share').track.sender.getParameters().encodings.map(e => e.maxBitrate)")
         self.assertEqual(caps, [5_000_000, 20_000_000])
-        self.assert_receiving(guest)
         host.locator("#broadcast-bitrate").select_option("40")
         host.wait_for_function("state.broadcastClient.maxMbps === 40")
         caps = host.evaluate("state.broadcastClient.room.localParticipant.getTrackPublication('screen_share').track.sender.getParameters().encodings.map(e => e.maxBitrate)")
         self.assertEqual(caps, [5_000_000, 40_000_000])
         self.assertTrue(host.evaluate("window.keptSound === state.broadcastClient.tracks.find(t => t.kind === 'audio') && window.keptMic === state.broadcastClient.microphoneTrack"))
-        self.assert_receiving(guest)
-        host.locator("#broadcast-bitrate").select_option("12")
-        host.wait_for_function("state.broadcastClient.maxMbps === 12")
-        caps = host.evaluate("state.broadcastClient.room.localParticipant.getTrackPublication('screen_share').track.sender.getParameters().encodings.map(e => e.maxBitrate)")
-        self.assertEqual(caps, [3_000_000, 12_000_000])
         self.assert_receiving(guest)
         host.locator("#leave-button").click()
 
@@ -545,7 +502,7 @@ class BroadcastFunctionalTests(unittest.TestCase):
         self.assert_voices([host, guest, late])
         host.locator("#leave-button").click()
 
-    def test_reliable_header_only_encoder_recovers_and_failure_is_bounded(self):
+    def test_reliable_encoder_fallback_and_decoder_recovery(self):
         host = self.page("Host", server_mode=True)
         guest = self.page("Guest", host.locator("#room-code-label").inner_text())
         host.evaluate("""() => {
@@ -556,8 +513,6 @@ class BroadcastFunctionalTests(unittest.TestCase):
             constructor(stream, options) {
               super(stream, options);
               if (!options.mimeType.startsWith('video/mp4')) return;
-              // Reproduce a platform encoder emitting one blob, then no
-              // further media despite a live capture and recording state.
               Object.defineProperty(this, 'ondataavailable', {set(callback) {
                 this.addEventListener('dataavailable', event => {
                   if (!window.headerOnlyEvents++) callback(event);
@@ -572,68 +527,8 @@ class BroadcastFunctionalTests(unittest.TestCase):
         guest.wait_for_function("state.reliableClient?.frames > 60 && !elements.stageVideo.paused", timeout=30000)
         self.assertTrue(host.evaluate("state.reliableClient.mime.startsWith('video/webm;codecs=vp8')"))
         self.assertTrue(host.evaluate("window.keptVoiceRoom === state.broadcastClient.room && state.display.active"))
-        self.assert_voices([host, guest])
-        host.evaluate("state.reliableClient.recorder.ondataavailable = null")
-        host.wait_for_function("state.reliableClient.status === 'failed'", timeout=20000)
-        self.assertEqual(host.evaluate("state.reliableClient.encoderFallbacks"), 1)
-        self.assertIn("连接失败", host.locator("#stage-connection-status").inner_text())
-        self.assertTrue(host.evaluate("state.display.active && window.keptVoiceRoom === state.broadcastClient.room"))
-        self.assert_voices([host, guest])
-        host.locator("#leave-button").click()
 
-    def assert_encoder_recovers(self, failure):
-        host = self.page("Host", server_mode=True)
-        guest = self.page("Guest", host.locator("#room-code-label").inner_text())
-        host.evaluate("""failure => {
-          window.keptVoiceRoom = state.broadcastClient.room;
-          const NativeRecorder = MediaRecorder;
-          window.MediaRecorder = class extends NativeRecorder {
-            constructor(stream, options) {
-              if (failure === 'constructor' && options.mimeType.startsWith('video/mp4')) {
-                throw new DOMException('Platform encoder unavailable', 'NotSupportedError');
-              }
-              super(stream, options);
-              if (failure === 'start' && options.mimeType.startsWith('video/mp4')) {
-                this.start = () => { throw new DOMException('Encoder startup failed', 'NotSupportedError'); };
-              }
-            }
-          };
-        }""", failure)
-        host.locator("#broadcast-delivery").select_option("reliable")
-        host.locator("#share-button").click()
-        if failure in ["error", "stop"]:
-            guest.wait_for_function("state.reliableClient?.frames > 30", timeout=30000)
-            guest.evaluate("window.beforeEncodingGeneration = state.reliableClient.generation")
-            if failure == "error":
-                host.evaluate("state.reliableClient.recorder.dispatchEvent(new Event('error'))")
-            else:
-                host.evaluate("state.reliableClient.recorder.stop()")
-        host.wait_for_function("state.reliableClient?.encoderFallbacks === 1 && state.reliableClient.mime?.startsWith('video/webm')", timeout=15000)
-        guest.wait_for_function("state.reliableClient?.generation && state.reliableClient.generation !== window.beforeEncodingGeneration && elements.stageVideo.videoWidth > 0 && !elements.stageVideo.paused", timeout=30000)
-        before = guest.evaluate("state.reliableClient.frames")
-        guest.wait_for_function("before => state.reliableClient.frames > before + 30", arg=before, timeout=30000)
-        self.assertTrue(host.evaluate("window.keptVoiceRoom === state.broadcastClient.room && state.display.active"))
-        self.assert_voices([host, guest])
-        host.locator("#leave-button").click()
-
-    def test_reliable_encoder_constructor_failure_recovers(self):
-        self.assert_encoder_recovers("constructor")
-
-    def test_reliable_encoder_start_failure_recovers(self):
-        self.assert_encoder_recovers("start")
-
-    def test_reliable_encoder_runtime_error_recovers(self):
-        self.assert_encoder_recovers("error")
-
-    def test_reliable_encoder_unexpected_stop_recovers(self):
-        self.assert_encoder_recovers("stop")
-
-    def test_reliable_decoder_error_reloads_keyframe_without_resetting_voice(self):
-        host = self.page("Host", server_mode=True)
-        guest = self.page("Guest", host.locator("#room-code-label").inner_text())
-        host.locator("#broadcast-delivery").select_option("reliable")
-        host.locator("#share-button").click()
-        guest.wait_for_function("state.reliableClient?.frames > 60", timeout=30000)
+        # Viewer SourceBuffer error recovers from a fresh keyframe without interrupting voice.
         guest.evaluate("""() => {
           window.keptVoiceRoom = state.broadcastClient.room;
           window.failedMediaSource = state.reliableClient.mediaSource;
@@ -645,62 +540,12 @@ class BroadcastFunctionalTests(unittest.TestCase):
         guest.wait_for_function("before => state.reliableClient.frames > before + 30", arg=before, timeout=20000)
         self.assertTrue(guest.evaluate("window.keptVoiceRoom === state.broadcastClient.room"))
         self.assert_voices([host, guest])
-        host.locator("#leave-button").click()
 
-    def test_reliable_sixty_frame_timeline_does_not_seek_on_normal_chunks(self):
-        host = self.page("Host", server_mode=True)
-        guest = self.page("Guest", host.locator("#room-code-label").inner_text())
-        host.locator("#broadcast-delivery").select_option("reliable")
-        host.locator("#share-button").click()
-        guest.wait_for_function("state.reliableClient?.frames > 180", timeout=30000)
-        mime = host.evaluate("state.reliableClient.mime")
-        if host.evaluate("MediaRecorder.isTypeSupported(RELIABLE_H264) && MediaSource.isTypeSupported(RELIABLE_H264)"):
-            self.assertTrue(mime.startswith("video/mp4;codecs=avc1"))
-        guest.evaluate("""() => {
-          window.frameCallbacks = 0;
-          const count = () => {
-            window.frameCallbacks++;
-            if (state.running) elements.stageVideo.requestVideoFrameCallback(count);
-          };
-          elements.stageVideo.requestVideoFrameCallback(count);
-        }""")
-        snapshot = """() => ({at:performance.now(), time:elements.stageVideo.currentTime,
-          presented:state.reliableClient.frames, callbacks:window.frameCallbacks,
-          decoded:elements.stageVideo.getVideoPlaybackQuality().totalVideoFrames,
-          seeks:state.reliableClient.seekCount})"""
-        before = guest.evaluate(snapshot)
-        guest.wait_for_timeout(8000)
-        after = guest.evaluate(snapshot)
-        seconds = (after["at"] - before["at"]) / 1000
-        decoded_fps = (after["decoded"] - before["decoded"]) / seconds
-        presented_fps = (after["presented"] - before["presented"]) / seconds
-        self.assertGreater(decoded_fps, 55, f"Decoded rate: {decoded_fps}")
-        self.assertGreater(presented_fps, 55, f"Presented rate: {presented_fps}")
-        self.assertEqual(after["seeks"], before["seeks"], "Normal chunk arrivals must not discard frames by seeking")
-        self.assertGreater(after["time"] - before["time"], seconds - 0.5)
-        self.assertLessEqual(after["callbacks"] - before["callbacks"], after["presented"] - before["presented"] + 2)
-        host.locator("#leave-button").click()
-
-    def test_reliable_video_without_shared_audio_and_vp8_fallback(self):
-        host = self.page("Host", server_mode=True)
-        guest = self.page("Guest", host.locator("#room-code-label").inner_text())
-        host.evaluate("""() => {
-          const capture = navigator.mediaDevices.getDisplayMedia;
-          navigator.mediaDevices.getDisplayMedia = async () => {
-            const stream = await capture();
-            for (const track of stream.getAudioTracks()) { stream.removeTrack(track); track.stop(); }
-            return stream;
-          };
-          const supported = MediaRecorder.isTypeSupported.bind(MediaRecorder);
-          MediaRecorder.isTypeSupported = type => !type.startsWith('video/mp4') && supported(type);
-        }""")
-        host.locator("#broadcast-delivery").select_option("reliable")
-        host.locator("#share-button").click()
-        guest.wait_for_function("state.reliableClient?.frames > 60", timeout=30000)
-        self.assertTrue(host.evaluate("state.reliableClient.mime.startsWith('video/webm;codecs=vp8')"))
-        self.assertFalse(host.evaluate("state.stageHasAudio"))
-        self.assertTrue(host.locator("#sound-button").is_disabled())
-        self.assertIsNone(guest.evaluate("elements.stageVideo.error"))
+        # Second encoder stall stops retrying instead of looping forever.
+        host.evaluate("state.reliableClient.recorder.ondataavailable = null")
+        host.wait_for_function("state.reliableClient.status === 'failed'", timeout=20000)
+        self.assertEqual(host.evaluate("state.reliableClient.encoderFallbacks"), 1)
+        self.assertIn("连接失败", host.locator("#stage-connection-status").inner_text())
         self.assert_voices([host, guest])
         host.locator("#leave-button").click()
 

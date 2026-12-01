@@ -412,9 +412,10 @@ node tests/media.test.js
 node tests/topology.test.js
 node tests/health.test.js
 node tests/broadcast-stats.test.js
-node tests/reliable-upload.test.js
+node tests/reliable.test.js
 node --check static/app.js
 node --check static/broadcast.js
+node --check static/reliable.js
 docker compose --env-file .env -f compose.public.yaml config --quiet
 ```
 
@@ -427,7 +428,7 @@ python3 -m venv /tmp/syncast-test-venv
 /tmp/syncast-test-venv/bin/python tests/browser_functional.py
 ```
 
-也可以通过 `SYNCAST_TEST_BROWSER` 指定已有 Chrome/Chromium 可执行文件，省略浏览器下载。测试通过实际解码帧和音频接收量增长验证媒体传输，覆盖五人语音、星型和树状共享、独立分辨率与帧率、共享重启后的静音保持、中转成员退出、房主关闭房间、麦克风权限拒绝与恢复、加入失败后的采集释放，以及窄屏操作栏。还覆盖延迟新上游时的旧画面保持、健康分支不重建、自动模式的持续压力门槛，以及注入 ICE 故障和丢失信令后的恢复与重试上限。新增测试覆盖连接仍正常时的媒体停滞检测、直播重建期间的语音保持、共享音频恢复前的重试计数、手动重连，以及编码压力报告的过期与中转选择。真实屏幕选择器、系统音频兼容性和公网 P2P 穿透仍需在目标设备及网络上验证。
+也可以通过 `SYNCAST_TEST_BROWSER` 指定已有 Chrome/Chromium 可执行文件，省略浏览器下载。测试通过实际解码帧和音频接收量增长验证媒体传输，覆盖五人语音、星型和树状共享、独立分辨率与帧率、共享重启后的静音保持、中转成员退出、房主关闭房间、麦克风权限拒绝与恢复、加入失败后的采集释放，以及窄屏操作栏。还覆盖延迟新上游时的旧画面保持、健康分支不重建、自动模式的持续压力门槛、注入 ICE 故障和丢失信令后的恢复与重试上限，以及连接仍正常时的媒体停滞检测、直播重建期间的语音保持与手动重连。真实屏幕选择器、系统音频兼容性和公网 P2P 穿透仍需在目标设备及网络上验证。
 
 服务器广播的真实浏览器测试另需本机 `livekit-server`（与部署版本一致）。测试会自行启动仅监听本机的 SFU，使用合成媒体验证三名观众收流、房主发布一条带多层编码的视频轨道、观众独立选层、多人双向服务器语音、无屏幕通话、静音与重连、麦克风拒绝及重新授权、广播与 P2P 互切、停止共享时保持通话、新成员不发起 P2P、房主离开、SFU 故障提示、麦克风和成员变化时播放器不重载，以及真实共享流统计：
 

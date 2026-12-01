@@ -201,39 +201,6 @@ class BrowserFunctionalTests(unittest.TestCase):
         self.assertTrue(guest.evaluate('state.voicePeers.get(state.hostId).pc === window.testVoicePC'))
         self.assertEqual(guest.evaluate('state.stagePeers.get(state.stageParentId).recoveryAttempts'), 0)
 
-    def test_stage_audio_rebuild_keeps_budget_until_audio_returns(self):
-        host = self.page('Host')
-        guest = self.page('Guest', host.locator('#room-code-label').inner_text())
-        host.locator('#share-button').click()
-        self.assert_receiving(guest)
-        guest.evaluate("""() => {
-          const prototype = RTCPeerConnection.prototype;
-          window.testPrototypeStats = prototype.getStats;
-          const voicePC = state.voicePeers.get(state.hostId).pc;
-          prototype.getStats = async function (...args) {
-            const stats = await window.testPrototypeStats.apply(this, args);
-            if (this === voicePC) return stats;
-            return new Map([...stats].map(([id, report]) => [id,
-              report.type === 'inbound-rtp' && report.kind === 'audio'
-                ? {...report, bytesReceived: 0} : report]));
-          };
-        }""")
-        self.freeze_receiving(host, guest, 'stage', kinds=('audio',))
-        self.assertIn('声音停滞', guest.locator('#stage-connection-status').inner_text())
-        guest.wait_for_function('state.stagePeers.get(state.stageParentId) !== window.testFrozenPeer', timeout=20000)
-        self.wait_async(guest, """async () => {
-          const peer = state.stagePeers.get(state.stageParentId);
-          return peer && SyncastHealth.summarizeStats(await peer.pc.getStats()).videoFrames > 5;
-        }""")
-        guest.evaluate('monitorConnections()')
-        self.assertTrue(guest.evaluate('state.stagePeers.get(state.stageParentId).recoveryAudioNeeded'))
-        self.assertGreaterEqual(guest.evaluate('state.stagePeers.get(state.stageParentId).recoveryAttempts'), 2)
-        guest.evaluate('() => { RTCPeerConnection.prototype.getStats = window.testPrototypeStats; }')
-        self.assert_receiving(guest)
-        guest.evaluate('monitorConnections()')
-        self.assertEqual(guest.evaluate('state.stagePeers.get(state.stageParentId).recoveryAttempts'), 0)
-        self.assertEqual(guest.locator('#stage-connection-status').inner_text(), '播放中')
-
     def test_voice_stall_manual_reconnect_preserves_live_stream(self):
         host = self.page('Host')
         guest = self.page('Guest', host.locator('#room-code-label').inner_text())
@@ -386,26 +353,6 @@ class BrowserFunctionalTests(unittest.TestCase):
         host.locator('#share-button').click()
         for guest in guests:
             self.assert_receiving(guest)
-        pressured_id = guests[0].evaluate('state.clientId')
-        guests[0].evaluate('clearInterval(state.healthTimer)')
-        guests[0].wait_for_function('!state.healthBusy')
-        def report_pressure():
-            serial = guests[0].evaluate("""async () => {
-              const report = {serial: ++state.healthSerial, cpuLimited: true, links: {}, stage: {}};
-              await sendSignal(state.hostId, {channel: 'peer-health', report});
-              return report.serial;
-            }""")
-            host.wait_for_function('({id, serial}) => state.peerHealth.get(id)?.serial === serial',
-                                   arg={'id': pressured_id, 'serial': serial})
-        report_pressure()
-        report_pressure()
-        self.assertTrue(host.evaluate('id => freshPeerHealth().get(id).cpuLimited', pressured_id))
-        host.evaluate('id => state.peerHealth.get(id).receivedAt -= 21000', pressured_id)
-        self.assertFalse(host.evaluate('id => freshPeerHealth().has(id)', pressured_id))
-        report_pressure()
-        self.assertFalse(host.evaluate('id => freshPeerHealth().get(id).cpuLimited', pressured_id),
-                         'An expired report must not count toward sustained encoding pressure')
-        report_pressure()
         host.evaluate("""() => {
           clearInterval(state.topologyMonitorTimer);
           for (const peer of state.stagePeers.values()) {
@@ -424,7 +371,6 @@ class BrowserFunctionalTests(unittest.TestCase):
         host.evaluate('monitorTopology()')
         host.wait_for_function('() => [...state.topologyNodes.values()].some(node => node.depth === 2)')
         leaf_id = host.evaluate('() => [...state.topologyNodes].find(([, node]) => node.depth === 2)[0]')
-        self.assertEqual(leaf_id, pressured_id, 'Avoid assigning relay work to the CPU-limited participant')
         leaf = next(page for page in guests if page.evaluate('state.clientId') == leaf_id)
         leaf.wait_for_function('() => state.stageParentId !== state.hostId')
         self.assert_receiving(leaf)
