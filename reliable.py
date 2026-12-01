@@ -18,7 +18,7 @@ MIMES = {"video/webm;codecs=vp8,opus", "video/webm;codecs=vp8",
 
 
 def supported_mime(mime):
-    return mime in MIMES or re.fullmatch(r"video/mp4;codecs=avc1\.[0-9a-f]{6}(?:,mp4a\.40\.2)?", mime) is not None
+    return mime in MIMES or re.fullmatch(r"video/mp4;codecs=avc1\.[0-9a-fA-F]{6}(?:,mp4a\.40\.2)?", mime) is not None
 
 
 def _vint(data, offset, identifier=False):
@@ -125,9 +125,15 @@ class Relay:
         self.updated = 0.0
         self.active = True
         self.video_track = 1
+        self.trex_flags = None
         self.pending = {}
         self.retired = []
         self.parse_position = 0
+
+    def activate(self):
+        with self.condition:
+            self.active = True
+            self.condition.notify_all()
 
     def append(self, generation, sequence, mime, body):
         if not body or len(body) > MAX_SEGMENT or not generation or len(generation) > 80:
@@ -135,6 +141,8 @@ class Relay:
         if not supported_mime(mime):
             raise ValueError("广播编码不受支持")
         with self.condition:
+            if not self.active:
+                raise ValueError("可靠广播尚未开始")
             if generation != self.generation:
                 if generation in self.retired or not 0 <= sequence < 8:
                     raise ValueError("广播片段已过期，请重新开始共享")
@@ -147,13 +155,20 @@ class Relay:
                 self.data.clear()
                 self.clusters.clear()
                 self.base = 0
+                self.video_track = 1
+                self.trex_flags = None
                 self.pending = {}
                 self.parse_position = 0
+            elif mime != self.mime:
+                raise ValueError("广播编码与当前流不一致")
             if sequence <= self.sequence:
                 return  # A repeated upload after a lost ACK must be harmless.
             if sequence > self.sequence + 32 or sum(len(x) for x in self.pending.values()) + len(body) > MAX_CACHE:
                 raise ValueError("广播上传窗口已满，请重新开始共享")
             self.pending.setdefault(sequence, body)
+            prev_sequence = self.sequence
+            prev_len = len(self.data)
+            prev_parse_position = self.parse_position
             chunks = []
             while self.sequence + 1 in self.pending:
                 self.sequence += 1
@@ -163,30 +178,42 @@ class Relay:
             body = b"".join(chunks)
             scan_from = max(0, len(self.data) - len(CLUSTER) + 1)
             self.data.extend(body)
-            if mime.startswith("video/mp4"):
-                for kind, position, payload, end in mp4.boxes(self.data, self.parse_position - self.base):
-                    if kind == b"moof":
-                        if not self.initialization:
+            try:
+                if self.mime.startswith("video/mp4"):
+                    start = self.parse_position - self.base
+                    if start >= 0:
+                        for kind, position, payload, end in mp4.boxes(self.data, start):
+                            if kind == b"moof":
+                                if not self.initialization and self.base == 0:
+                                    if position > 64 * 1024:
+                                        raise ValueError("广播初始化数据过大")
+                                    self.initialization = bytes(self.data[:position])
+                                    self.video_track = mp4.video_track(self.initialization)
+                                    self.trex_flags = mp4.default_sample_flags(self.initialization, self.video_track)
+                                self.clusters[self.base + position] = mp4.keyframe(
+                                    self.data, payload, end, self.video_track, self.trex_flags
+                                )
+                            self.parse_position = self.base + end
+                else:
+                    position = self.data.find(CLUSTER, scan_from)
+                    while position >= 0:
+                        absolute = self.base + position
+                        if not self.initialization and self.base == 0:
                             if position > 64 * 1024:
                                 raise ValueError("广播初始化数据过大")
                             self.initialization = bytes(self.data[:position])
-                            self.video_track = mp4.video_track(self.initialization)
-                        self.clusters[self.base + position] = mp4.keyframe(self.data, payload, end, self.video_track)
-                    self.parse_position = self.base + end
-            else:
-                position = self.data.find(CLUSTER, scan_from)
-                while position >= 0:
-                    absolute = self.base + position
-                    if not self.initialization and self.base == 0:
-                        if position > 64 * 1024:
-                            raise ValueError("广播初始化数据过大")
-                        self.initialization = bytes(self.data[:position])
-                        self.video_track = _video_track(self.initialization)
-                    self.clusters.setdefault(absolute, None)
-                    position = self.data.find(CLUSTER, position + len(CLUSTER))
-                for absolute, keyframe in list(self.clusters.items()):
-                    if keyframe is None:
-                        self.clusters[absolute] = _starts_with_keyframe(self.data, absolute - self.base, self.video_track)
+                            self.video_track = _video_track(self.initialization)
+                        self.clusters.setdefault(absolute, None)
+                        position = self.data.find(CLUSTER, position + len(CLUSTER))
+                    for absolute, keyframe in list(self.clusters.items()):
+                        if keyframe is None:
+                            self.clusters[absolute] = _starts_with_keyframe(self.data, absolute - self.base, self.video_track)
+            except ValueError:
+                del self.data[prev_len:]
+                self.sequence = prev_sequence
+                self.parse_position = prev_parse_position
+                self.clusters = {p: key for p, key in self.clusters.items() if p < self.base + prev_len}
+                raise
             excess = len(self.data) - MAX_CACHE
             if excess > 0:
                 del self.data[:excess]
@@ -216,9 +243,18 @@ class Relay:
 
     def close(self):
         with self.condition:
+            if self.generation:
+                self.retired = (self.retired + [self.generation])[-16:]
             self.active = False
+            self.generation = ""
+            self.sequence = -1
+            self.mime = ""
+            self.initialization = b""
             self.data.clear()
             self.clusters.clear()
-            self.initialization = b""
+            self.base = 0
+            self.video_track = 1
+            self.trex_flags = None
             self.pending.clear()
+            self.parse_position = 0
             self.condition.notify_all()

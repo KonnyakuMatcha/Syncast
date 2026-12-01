@@ -1,6 +1,8 @@
 """Minimal fragmented-MP4 indexing for bounded live relay (no transcoding)."""
 
 def boxes(data, start=0, end=None):
+    if start < 0:
+        return
     end = len(data) if end is None else min(end, len(data))
     while start + 8 <= end:
         size = int.from_bytes(data[start:start + 4], "big")
@@ -37,11 +39,28 @@ def video_track(initialization):
     return None
 
 
-def keyframe(data, start, end, video_track_id):
+def default_sample_flags(initialization, video_track_id):
+    if video_track_id is None:
+        return None
+    for kind, _, start, end in boxes(initialization):
+        if kind != b"moov":
+            continue
+        for child, _, a, b in boxes(initialization, start, end):
+            if child != b"mvex":
+                continue
+            for leaf, _, p, q in boxes(initialization, a, b):
+                if leaf == b"trex" and q - p >= 24:
+                    track_id = int.from_bytes(initialization[p + 4:p + 8], "big")
+                    if track_id == video_track_id:
+                        return int.from_bytes(initialization[p + 20:p + 24], "big")
+    return None
+
+
+def keyframe(data, start, end, video_track_id, trex_default_flags=None):
     for kind, _, a, b in boxes(data, start, end):
         if kind != b"traf":
             continue
-        track_id, default_flags, runs = None, None, []
+        track_id, default_flags, runs = None, trex_default_flags, []
         for field, _, p, q in boxes(data, a, b):
             if field == b"tfhd" and q - p >= 8:
                 flags = int.from_bytes(data[p + 1:p + 4], "big")

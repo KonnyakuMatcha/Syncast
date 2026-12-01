@@ -34,9 +34,23 @@ def fragment(sync=True, first_flags=True):
 class FragmentedMP4Tests(unittest.TestCase):
     def test_platform_avc_profiles_are_supported_but_other_media_are_rejected(self):
         self.assertTrue(reliable.supported_mime("video/mp4;codecs=avc1.42e01f,mp4a.40.2"))
+        self.assertTrue(reliable.supported_mime("video/mp4;codecs=avc1.4D002A,mp4a.40.2"))
         self.assertTrue(reliable.supported_mime("video/mp4;codecs=avc1.64002a"))
         self.assertFalse(reliable.supported_mime("video/mp4;codecs=avc1.invalid,mp4a.40.2"))
         self.assertFalse(reliable.supported_mime("audio/mp4;codecs=mp4a.40.2"))
+
+    def test_boxes_rejects_negative_start_and_trex_default_flags_fallback(self):
+        self.assertEqual(list(mp4.boxes(INIT, -4)), [])
+        trex_sync = box(b"trex", b"\0\0\0\0" + (2).to_bytes(4, "big") + b"\0" * 12 + (0x02000000).to_bytes(4, "big"))
+        init_with_trex = box(b"ftyp", b"iso5") + box(b"moov", track(1, b"soun") + track(2, b"vide") + box(b"mvex", trex_sync))
+        # Fragment with neither tfhd default-sample-flags (0x20) nor trun sample flags (0x4 / 0x400).
+        tfhd = box(b"tfhd", b"\x00\x02\x00\x00" + (2).to_bytes(4, "big"))
+        trun = box(b"trun", (0x1).to_bytes(4, "big") + (1).to_bytes(4, "big") + b"\0" * 4)
+        frag = box(b"moof", box(b"traf", tfhd + trun)) + box(b"mdat", b"encoded")
+        relay = reliable.Relay()
+        relay.append("trex-gen", 0, "video/mp4;codecs=avc1.4d002a,mp4a.40.2", init_with_trex + frag)
+        self.assertEqual(list(relay.clusters.values()), [True])
+        self.assertIsNotNone(relay.read("", 0))
 
     def test_video_track_is_identified_by_handler_not_track_order(self):
         self.assertEqual(mp4.video_track(INIT), 2)

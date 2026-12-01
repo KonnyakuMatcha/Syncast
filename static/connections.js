@@ -144,6 +144,10 @@ async function reconnectMedia() {
   if (!state.running || state.reconnecting) return;
   state.reconnecting = true;
   renderConnectionStatus();
+  // Trigger playback synchronously within the click gesture so browser
+  // autoplay policies unlock audio/video before async reconnect work runs.
+  for (const audio of elements.remoteAudio.querySelectorAll("audio")) audio.play().catch(() => {});
+  if (elements.stageVideo.srcObject || elements.stageVideo.src) elements.stageVideo.play().catch(() => {});
   try {
     await syncRoomState().catch((error) => console.warn("Unable to refresh room state before media reconnect", error));
     if (state.stageTransport === "server") {
@@ -151,7 +155,7 @@ async function reconnectMedia() {
       updateServerBroadcast();
     }
     for (const audio of elements.remoteAudio.querySelectorAll("audio")) audio.play().catch(() => {});
-    if (elements.stageVideo.srcObject) elements.stageVideo.play().catch(() => {});
+    if (elements.stageVideo.srcObject || elements.stageVideo.src) elements.stageVideo.play().catch(() => {});
     const all = [
       ...[...state.voicePeers].map(([id, peer]) => ({ id, peer, channel: "voice" })),
       ...[...state.stagePeers].filter(([, peer]) => !peer.retiring).map(([id, peer]) => ({ id, peer, channel: "stage" })),

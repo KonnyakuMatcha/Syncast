@@ -9,6 +9,7 @@ import json
 import mimetypes
 import os
 import secrets
+import socket
 import ssl
 import string
 import subprocess
@@ -28,6 +29,9 @@ ROOT = Path(__file__).resolve().parent
 STATIC_DIR = ROOT / "static"
 CERT_DIR = ROOT / ".cert"
 MAX_BODY_BYTES = 256_000
+MAX_SIGNAL_BYTES = 64_000
+MAX_ROOMS = 256
+REQUEST_TIMEOUT_SECONDS = 30
 PARTICIPANT_TTL_SECONDS = 45
 ROOM_TTL_SECONDS = 6 * 60 * 60
 MAX_PARTICIPANTS = 12
@@ -105,6 +109,8 @@ class RoomStore:
     def create(self, name: str, relay_capable: bool = True, media_transport: str = "p2p") -> tuple[Room, Participant]:
         with self.lock:
             self.cleanup()
+            if len(self.rooms) >= MAX_ROOMS:
+                raise RuntimeError("服务器房间数已达上限，请稍后再试")
             while True:
                 code = "".join(secrets.choice(ROOM_ALPHABET) for _ in range(6))
                 if code not in self.rooms:
@@ -202,8 +208,10 @@ class LiveHandler(BaseHTTPRequestHandler):
 
     def handle(self) -> None:
         try:
+            if getattr(self, "connection", None) is not None:
+                self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
             super().handle()
-        except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLEOFError):
             # A tab may leave or abort its long poll before the reply arrives.
             self.close_connection = True
 
@@ -219,11 +227,14 @@ class LiveHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def read_json(self) -> dict:
+    def read_json(self, max_bytes: int = MAX_BODY_BYTES) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > MAX_BODY_BYTES:
+        if length <= 0 or length > max_bytes:
             raise ValueError("请求内容为空或过大")
-        value = json.loads(self.rfile.read(length))
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("请求内容不完整")
+        value = json.loads(raw)
         if not isinstance(value, dict):
             raise ValueError("请求格式无效")
         return value
@@ -274,26 +285,33 @@ class LiveHandler(BaseHTTPRequestHandler):
                 },
             })
             return
-        if parsed.path.startswith("/api/rooms/") and parsed.path.endswith("/events"):
-            self.get_events(parsed)
-            return
-        if parsed.path.startswith("/api/rooms/") and parsed.path.endswith("/ice"):
-            self.get_ice_config(parsed)
-            return
-        if parsed.path.startswith("/api/rooms/") and parsed.path.endswith("/state"):
-            query = parse_qs(parsed.query)
-            try:
-                with STORE.lock:
-                    room, _ = STORE.authenticate(parsed.path.split("/")[3], query.get("clientId", [""])[0], self.bearer_token())
-                    snapshot = {"mediaTransport": room.media_transport, "transportVersion": room.transport_version,
-                                "topologyMode": room.topology_mode, "stageTopology": room.stage_topology}
-                self.send_json(snapshot)
-            except PermissionError as error:
-                self.send_json({"error": str(error)}, HTTPStatus.UNAUTHORIZED)
-            return
-        if parsed.path.startswith("/api/rooms/") and parsed.path.endswith("/relay"):
-            self.get_reliable_media(parsed)
-            return
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["api", "rooms"]:
+            if parts[3] == "events":
+                self.get_events(parsed)
+                return
+            if parts[3] == "ice":
+                self.get_ice_config(parsed)
+                return
+            if parts[3] == "state":
+                query = parse_qs(parsed.query)
+                try:
+                    with STORE.lock:
+                        room, _ = STORE.authenticate(parts[2], query.get("clientId", [""])[0], self.bearer_token())
+                        snapshot = {
+                            "mediaTransport": room.media_transport,
+                            "transportVersion": room.transport_version,
+                            "topologyMode": room.topology_mode,
+                            "stageTopology": room.stage_topology,
+                            "participants": [item.public(room.host_id) for item in room.participants.values()],
+                        }
+                    self.send_json(snapshot)
+                except PermissionError as error:
+                    self.send_json({"error": str(error)}, HTTPStatus.UNAUTHORIZED)
+                return
+            if parts[3] == "relay":
+                self.get_reliable_media(parsed)
+                return
         self.serve_static(parsed.path)
 
     def do_POST(self) -> None:
@@ -302,11 +320,15 @@ class LiveHandler(BaseHTTPRequestHandler):
             parts = parsed.path.strip("/").split("/")
             if len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "relay":
                 query = parse_qs(parsed.query)
-                room, participant = STORE.authenticate(parts[2], query.get("clientId", [""])[0], self.bearer_token())
-                if participant.client_id != room.host_id:
-                    raise PermissionError("只有房主可以发布广播")
-                if room.media_transport != "server" or not room.stage_topology or not room.stage_topology["source"].get("reliable"):
-                    raise ValueError("可靠广播尚未开始")
+                with STORE.lock:
+                    room, participant = STORE.authenticate(parts[2], query.get("clientId", [""])[0], self.bearer_token())
+                    if participant.client_id != room.host_id:
+                        raise PermissionError("只有房主可以发布广播")
+                    if (room.media_transport != "server"
+                            or not room.stage_topology
+                            or not room.stage_topology["source"].get("live")
+                            or not room.stage_topology["source"].get("reliable")):
+                        raise ValueError("可靠广播尚未开始")
                 length = int(self.headers.get("Content-Length", "0"))
                 if length <= 0 or length > reliable.MAX_SEGMENT:
                     raise ValueError("广播数据无效或过大")
@@ -317,7 +339,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                                   self.headers.get("Content-Type", ""), body)
                 self.send_json({"ok": True})
                 return
-            payload = self.read_json()
+            max_bytes = MAX_SIGNAL_BYTES if (len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "signal") else MAX_BODY_BYTES
+            payload = self.read_json(max_bytes)
             if parsed.path == "/api/rooms":
                 transport = "server" if payload.get("mediaTransport") == "server" and broadcast.available() else "p2p"
                 room, participant = STORE.create(
@@ -357,6 +380,8 @@ class LiveHandler(BaseHTTPRequestHandler):
                         room.media_transport = transport
                         room.topology_mode = mode
                         room.transport_version += 1
+                        if transport != "server":
+                            room.relay.close()
                         room.publish("media-transport", {
                             "mediaTransport": transport, "transportVersion": room.transport_version,
                             "topologyMode": mode,
@@ -380,20 +405,23 @@ class LiveHandler(BaseHTTPRequestHandler):
                                 "transportVersion": room.transport_version, "enabled": payload.get("enabled") is True,
                                 "source": {key: source.get(key) is True for key in ("live", "hasAudio", "audioEnabled")},
                                 "nodes": nodes}
-                    response["source"]["reliable"] = source.get("reliable") is True
-                    if not response["source"]["live"] or not response["source"]["reliable"]:
+                    response["source"]["reliable"] = room.media_transport == "server" and source.get("reliable") is True
+                    if response["source"]["live"] and response["source"]["reliable"]:
+                        room.relay.activate()
+                    else:
                         room.relay.close()
                     room.stage_topology = response
                     room.publish("stage-topology", response)
                 self.send_json(response)
                 return
             if len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "signal":
-                room, participant = STORE.authenticate(
-                    parts[2], str(payload.get("clientId", "")), self.bearer_token()
-                )
-                recipient = str(payload.get("to", ""))
-                if recipient not in room.participants:
-                    raise LookupError("接收者已离开房间")
+                with STORE.lock:
+                    room, participant = STORE.authenticate(
+                        parts[2], str(payload.get("clientId", "")), self.bearer_token()
+                    )
+                    recipient = str(payload.get("to", ""))
+                    if recipient not in room.participants:
+                        raise LookupError("接收者已离开房间")
                 room.publish(
                     "signal",
                     {"from": participant.client_id, "data": payload.get("data")},
@@ -423,6 +451,8 @@ class LiveHandler(BaseHTTPRequestHandler):
             self.send_json({"error": str(error)}, HTTPStatus.UNAUTHORIZED)
         except LookupError as error:
             self.send_json({"error": str(error)}, HTTPStatus.NOT_FOUND)
+        except RuntimeError as error:
+            self.send_json({"error": str(error)}, HTTPStatus.SERVICE_UNAVAILABLE)
 
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
@@ -443,8 +473,12 @@ class LiveHandler(BaseHTTPRequestHandler):
         client_id = query.get("clientId", [""])[0]
         try:
             since = max(0, int(query.get("since", ["0"])[0]))
+        except ValueError as error:
+            self.send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
             room, _ = STORE.authenticate(parts[2], client_id, self.bearer_token())
-        except (ValueError, PermissionError) as error:
+        except PermissionError as error:
             self.send_json({"error": str(error)}, HTTPStatus.UNAUTHORIZED)
             return
 
@@ -483,10 +517,11 @@ class LiveHandler(BaseHTTPRequestHandler):
         })
 
     def get_reliable_media(self, parsed):
+        parts = parsed.path.strip("/").split("/")
         query = parse_qs(parsed.query)
         client_id = query.get("clientId", [""])[0]
         try:
-            room, _ = STORE.authenticate(parsed.path.split("/")[3], client_id, self.bearer_token())
+            room, _ = STORE.authenticate(parts[2], client_id, self.bearer_token())
             generation = query.get("generation", [""])[0][:80]
             cursor = max(0, int(query.get("cursor", ["0"])[0]))
         except ValueError as error:
@@ -569,8 +604,12 @@ def ensure_certificate(host: str) -> tuple[Path, Path]:
     key = CERT_DIR / "key.pem"
     metadata = CERT_DIR / "hosts.txt"
     addresses = {"127.0.0.1"}
-    if host != "0.0.0.0":
-        addresses.add(host)
+    dns_names = {"localhost"}
+    if host and host not in {"0.0.0.0", "::"}:
+        try:
+            addresses.add(str(ipaddress.ip_address(host)))
+        except ValueError:
+            dns_names.add(host)
     try:
         result = subprocess.run(["hostname", "-I"], check=True, capture_output=True, text=True)
         for candidate in result.stdout.split():
@@ -581,8 +620,17 @@ def ensure_certificate(host: str) -> tuple[Path, Path]:
             except ValueError:
                 continue
     except (OSError, subprocess.CalledProcessError):
-        pass
-    san = "DNS:localhost," + ",".join(f"IP:{address}" for address in sorted(addresses))
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                address = ipaddress.ip_address(info[4][0])
+                if not address.is_loopback:
+                    addresses.add(str(address))
+        except OSError:
+            pass
+    san = ",".join(
+        [*(f"DNS:{name}" for name in sorted(dns_names)),
+         *(f"IP:{address}" for address in sorted(addresses))]
+    )
     if certificate.exists() and key.exists() and metadata.exists() and metadata.read_text() == san:
         return certificate, key
     CERT_DIR.mkdir(exist_ok=True)
@@ -596,6 +644,10 @@ def ensure_certificate(host: str) -> tuple[Path, Path]:
         check=True,
         capture_output=True,
     )
+    try:
+        os.chmod(key, 0o600)
+    except OSError:
+        pass
     metadata.write_text(san)
     return certificate, key
 

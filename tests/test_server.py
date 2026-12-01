@@ -191,8 +191,85 @@ class LiveServerTests(unittest.TestCase):
         status, snapshot = self.request("GET", path, token=guest["sessionToken"])
         self.assertEqual(status, 200)
         self.assertEqual(snapshot["stageTopology"], topology)
+        self.assertEqual({p["id"] for p in snapshot["participants"]}, {host["clientId"], guest["clientId"]})
         payload["transportVersion"] = 123
         self.assertEqual(self.request("POST", f"/api/rooms/{code}/stage", payload, host["sessionToken"])[0], 400)
+
+    def test_reliable_lifecycle_stops_uploads_and_reactivates_cleanly(self):
+        import reliable
+        with patch.dict(server.os.environ, self.broadcast_env, clear=True):
+            _, host = self.request("POST", "/api/rooms", {"name": "Host", "mediaTransport": "server"})
+            code = host["roomCode"]
+            self.request("POST", f"/api/rooms/{code}/stage", {"clientId": host["clientId"], "transportVersion": 0,
+                "source": {"live": True, "reliable": True}, "nodes": {}}, host["sessionToken"])
+            body = b"init" + reliable.CLUSTER + b"\xe7\x81\x00\xa3\x85\x81\x00\x00\x80x"
+
+            def upload(generation, sequence):
+                connection = HTTPConnection("127.0.0.1", self.port, timeout=3)
+                connection.request("POST", f"/api/rooms/{code}/relay?clientId={host['clientId']}", body=body,
+                    headers={"Authorization": f"Bearer {host['sessionToken']}", "Content-Type": "video/webm;codecs=vp8,opus",
+                             "X-Broadcast-Generation": generation, "X-Broadcast-Sequence": str(sequence)})
+                response = connection.getresponse()
+                response.read()
+                connection.close()
+                return response.status
+
+            self.assertEqual(upload("gen1", 0), 200)
+            # Stop sharing: reliable flag stays true in payload, but live is False.
+            self.request("POST", f"/api/rooms/{code}/stage", {"clientId": host["clientId"], "transportVersion": 0,
+                "source": {"live": False, "reliable": True}, "nodes": {}}, host["sessionToken"])
+            self.assertFalse(server.STORE.rooms[code].relay.active)
+            self.assertEqual(upload("gen1", 1), 400)
+            # Restart sharing: relay must be active before first upload arrives, while old generation stays retired.
+            self.request("POST", f"/api/rooms/{code}/stage", {"clientId": host["clientId"], "transportVersion": 0,
+                "source": {"live": True, "reliable": True}, "nodes": {}}, host["sessionToken"])
+            self.assertTrue(server.STORE.rooms[code].relay.active)
+            self.assertEqual(upload("gen1", 0), 400)
+            self.assertEqual(upload("gen2", 0), 200)
+            # Switching back to P2P must close relay and clear source.reliable on stage.
+            self.request("POST", f"/api/rooms/{code}/transport", {"clientId": host["clientId"],
+                "mediaTransport": "p2p", "topologyMode": "direct"}, host["sessionToken"])
+            self.assertFalse(server.STORE.rooms[code].relay.active)
+            status, stage = self.request("POST", f"/api/rooms/{code}/stage", {"clientId": host["clientId"],
+                "transportVersion": 1, "source": {"live": True, "reliable": True}, "nodes": {}}, host["sessionToken"])
+            self.assertEqual(status, 200)
+            self.assertFalse(stage["source"]["reliable"])
+            self.assertFalse(server.STORE.rooms[code].relay.active)
+            self.request("DELETE", f"/api/rooms/{code}?clientId={host['clientId']}", token=host["sessionToken"])
+
+    def test_events_invalid_since_room_cap_and_signal_limit(self):
+        _, host = self.request("POST", "/api/rooms", {"name": "Host"})
+        code = host["roomCode"]
+        _, guest = self.request("POST", f"/api/rooms/{code}/join", {"name": "Guest"})
+        status, _ = self.request("GET", f"/api/rooms/{code}/events?clientId={guest['clientId']}&since=notanumber",
+                                 token=guest["sessionToken"])
+        self.assertEqual(status, 400)
+        oversized = {"clientId": host["clientId"], "to": guest["clientId"], "data": {"blob": "a" * (server.MAX_SIGNAL_BYTES + 100)}}
+        status, _ = self.request("POST", f"/api/rooms/{code}/signal", oversized, host["sessionToken"])
+        self.assertEqual(status, 400)
+        with patch.object(server, "MAX_ROOMS", len(server.STORE.rooms)):
+            status, _ = self.request("POST", "/api/rooms", {"name": "Overflow"})
+            self.assertEqual(status, 503)
+        self.request("DELETE", f"/api/rooms/{code}?clientId={host['clientId']}", token=host["sessionToken"])
+
+    def test_ensure_certificate_classifies_hostname_as_dns_san(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_dir = Path(tmp)
+            captured = {}
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "hostname":
+                    raise OSError("no hostname -I")
+                captured["cmd"] = cmd
+                (cert_dir / "key.pem").write_text("key")
+                (cert_dir / "cert.pem").write_text("cert")
+
+            with patch.object(server, "CERT_DIR", cert_dir), patch.object(server.subprocess, "run", side_effect=fake_run):
+                server.ensure_certificate("syncast.local")
+            san = captured["cmd"][-1]
+            self.assertIn("DNS:syncast.local", san)
+            self.assertNotIn("IP:syncast.local", san)
 
     def test_reliable_media_requires_session_and_only_host_can_upload(self):
         import reliable

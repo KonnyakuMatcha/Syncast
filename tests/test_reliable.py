@@ -72,6 +72,26 @@ class ReliableRelayTests(unittest.TestCase):
         relay.close()
         self.assertFalse(relay.active)
         self.assertEqual(len(relay.data), 0)
+        self.assertEqual(relay.generation, "")
+        self.assertEqual(relay.base, 0)
+        self.assertEqual(relay.parse_position, 0)
+        with self.assertRaises(ValueError):
+            relay.append("g", 30, "video/webm;codecs=vp8,opus", cluster())
+        relay.activate()
+        with self.assertRaises(ValueError):
+            relay.append("g", 0, "video/webm;codecs=vp8,opus", b"init" + cluster())
+        relay.append("g2", 0, "video/webm;codecs=vp8,opus", b"init2" + cluster())
+        metadata, body = relay.read("", 0)
+        self.assertEqual(metadata["generation"], "g2")
+        self.assertTrue(body.startswith(b"init2" + reliable.CLUSTER))
+
+    def test_oversized_initialization_does_not_corrupt_relay_state(self):
+        relay = reliable.Relay()
+        with self.assertRaises(ValueError):
+            relay.append("big-init", 0, "video/webm;codecs=vp8,opus", b"x" * (65 * 1024) + cluster())
+        self.assertEqual(len(relay.data), 0)
+        self.assertEqual(relay.sequence, -1)
+        self.assertEqual(relay.clusters, {})
 
 
 if __name__ == "__main__":

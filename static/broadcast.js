@@ -38,7 +38,12 @@ class SyncastBroadcast {
   }
 
   connect() {
-    if (!this.opening) this.opening = this.open();
+    if (!this.opening) {
+      this.opening = this.open().catch((error) => {
+        this.opening = null;
+        throw error;
+      });
+    }
     return this.opening;
   }
 
@@ -102,7 +107,13 @@ class SyncastBroadcast {
       this.stream = new MediaStream();
       this.onStream(this.stream);
     });
-    await room.connect(credentials.url, credentials.token, { autoSubscribe: true });
+    try {
+      await room.connect(credentials.url, credentials.token, { autoSubscribe: true });
+    } catch (error) {
+      if (this.room === room) this.room = null;
+      room.disconnect(false).catch(() => {});
+      throw error;
+    }
     if (this.closed) await room.disconnect(false);
   }
 
@@ -136,9 +147,13 @@ class SyncastBroadcast {
         this.tracks.push(track);
         if (track.kind === "video") {
           track.contentHint = "motion";
-          await track.applyConstraints(profile === "smooth"
-            ? { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 30 } }
-            : { width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 60 } });
+          try {
+            await track.applyConstraints(profile === "smooth"
+              ? { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 30 } }
+              : { width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 60 } });
+          } catch (error) {
+            console.warn("Unable to apply server broadcast constraints", error);
+          }
           if (this.closed) return;
         }
         await this.room.localParticipant.publishTrack(track, track.kind === "video" ? {
@@ -333,7 +348,17 @@ function updateServerBroadcast() {
           if (elements.stageVideo.srcObject !== stream) elements.stageVideo.srcObject = stream;
           elements.stageVideo.muted = !state.sharedSoundEnabled;
           if (elements.stageVideo.paused) {
-            elements.stageVideo.play().catch(() => showToast("点击重新连接以播放共享声音"));
+            elements.stageVideo.play().catch((error) => {
+              if (error?.name === "NotAllowedError" && !elements.stageVideo.muted) {
+                elements.stageVideo.muted = true;
+                state.sharedSoundEnabled = false;
+                updateMediaControls();
+                elements.stageVideo.play().catch(() => {});
+                showToast("点击“共享声音”开启直播声音");
+              } else {
+                showToast("点击重新连接以播放共享声音");
+              }
+            });
           }
         }
         showStage(hasVideo);
@@ -419,7 +444,34 @@ async function syncRoomState() {
   if (!state.running) return;
   const config = await request(`/api/rooms/${state.roomCode}/state?clientId=${encodeURIComponent(state.clientId)}`);
   if (!state.running || config.transportVersion < state.transportVersion) return;
+  let participantsChanged = false;
+  const added = [];
+  if (Array.isArray(config.participants)) {
+    const serverIds = new Set(config.participants.map((participant) => participant.id));
+    for (const id of [...state.participants.keys()]) {
+      if (id !== state.clientId && !serverIds.has(id)) {
+        cleanupParticipant(id);
+        participantsChanged = true;
+      }
+    }
+    for (const participant of config.participants) {
+      if (!state.participants.has(participant.id)) {
+        state.participants.set(participant.id, participant);
+        if (participant.id !== state.clientId) added.push(participant.id);
+        participantsChanged = true;
+      }
+    }
+  }
   applyMediaTransport(config);
+  if (participantsChanged) {
+    renderParticipants();
+    for (const id of added) {
+      if (state.stageTransport !== "server" && !state.voicePeers.has(id)) {
+        offerVoice(id).catch((error) => console.warn("Unable to offer voice after state sync", error));
+      }
+      sendSignal(id, { channel: "member-state", muted: state.microphoneMuted });
+    }
+  }
   if (state.isHost) await publishStageTopology();
   else if (config.stageTopology) {
     await applyStageTopology({ ...config.stageTopology, ...config.stageTopology.nodes?.[state.clientId] });

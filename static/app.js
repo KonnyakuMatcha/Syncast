@@ -137,7 +137,7 @@ function formatViewerQuality(quality = viewerQuality()) {
 }
 
 let toastTimer;
-const appBasePath = window.location.pathname.replace(/\/+$/, "");
+const appBasePath = window.location.pathname.replace(/\/index\.html$/, "").replace(/\/+$/, "");
 
 function appPath(path) {
   return `${appBasePath}${path}`;
@@ -434,7 +434,7 @@ function topologyNodeElement(node, nodes, level) {
   row.className = "topology-node-row";
   const avatar = document.createElement("span");
   avatar.className = "topology-avatar";
-  avatar.textContent = participant?.isHost ? "H" : ([participant?.name][0]?.[0] || "?");
+  avatar.textContent = participant?.isHost ? "H" : ([...(participant?.name || "")][0]?.toUpperCase() || "?");
   const name = document.createElement("span");
   name.className = "topology-node-name";
   name.textContent = participant?.name || "已离开成员";
@@ -514,7 +514,8 @@ async function publishStageTopologyNow() {
   const enabled = state.topologyEnabled;
   const plan = currentTopologyPlan();
   const source = { live: Boolean(state.display), hasAudio: Boolean(state.display?.getAudioTracks().length),
-    audioEnabled: state.sharedSoundEnabled, reliable: state.broadcastDelivery === "reliable" };
+    audioEnabled: state.sharedSoundEnabled,
+    reliable: state.stageTransport === "server" && state.broadcastDelivery === "reliable" };
   const transportVersion = state.transportVersion;
   const topology = await request(`/api/rooms/${state.roomCode}/stage`, {
     method: "POST", body: JSON.stringify({ clientId: state.clientId, transportVersion, enabled, source, nodes: plan }),
@@ -796,6 +797,11 @@ async function offerPeer(channel, peerId, peer, options = {}) {
   peer.makingOffer = true;
   try {
     const created = await peer.pc.createOffer(options);
+    if (peer.pc.signalingState !== "stable") {
+      peer.offerPending = true;
+      peer.restartPending ||= Boolean(options.iceRestart);
+      return;
+    }
     const offer = channel === "stage" ? SyncastMedia.enhanceSystemAudio(created) : created;
     await peer.pc.setLocalDescription(offer);
     await sendSignal(peerId, { channel, description: peer.pc.localDescription });
@@ -1169,6 +1175,30 @@ async function handleSignal(payload) {
   }
 }
 
+function cleanupParticipant(id) {
+  state.participants.delete(id);
+  state.peerHealth.delete(id);
+  state.stageRebuildState.delete(id);
+  state.memberStates.delete(id);
+  state.stageQualities.delete(id);
+  state.stageSubscriptions.delete(id);
+  state.blockedStageEdges.delete(id);
+  state.stageChildIds.delete(id);
+  state.topologyNodes.delete(id);
+  for (const node of state.topologyNodes.values()) {
+    node.childIds = node.childIds.filter((childId) => childId !== id);
+  }
+  for (const blockedParents of state.blockedStageEdges.values()) blockedParents.delete(id);
+  closePeer(state.voicePeers, id);
+  closeStagePeer(id);
+  if (id === state.stageParentId) {
+    state.stageStream = null;
+    elements.stageVideo.srcObject = null;
+    showStage(false);
+  }
+  removeRemoteAudio(id);
+}
+
 async function handleEvent(event) {
   const payload = event.payload;
   if (event.type === "media-transport") {
@@ -1184,36 +1214,21 @@ async function handleEvent(event) {
     if (payload.id === state.clientId) return;
     state.participants.set(payload.id, payload);
     renderParticipants();
-    await offerVoice(payload.id);
+    try {
+      await offerVoice(payload.id);
+    } catch (error) {
+      console.warn("Unable to offer voice to joined participant", error);
+    }
     await sendSignal(payload.id, { channel: "member-state", muted: state.microphoneMuted });
     if (state.isHost) await publishStageTopology();
     return;
   }
   if (event.type === "participant-left") {
-    state.participants.delete(payload.id);
-    state.peerHealth.delete(payload.id);
-    state.stageRebuildState.delete(payload.id);
-    state.memberStates.delete(payload.id);
-    state.stageQualities.delete(payload.id);
-    state.stageSubscriptions.delete(payload.id);
-    state.blockedStageEdges.delete(payload.id);
-    state.topologyNodes.delete(payload.id);
-    for (const node of state.topologyNodes.values()) {
-      node.childIds = node.childIds.filter((childId) => childId !== payload.id);
-    }
-    for (const blockedParents of state.blockedStageEdges.values()) blockedParents.delete(payload.id);
-    closePeer(state.voicePeers, payload.id);
-    closeStagePeer(payload.id);
-    if (payload.id === state.stageParentId) {
-      state.stageStream = null;
-      elements.stageVideo.srcObject = null;
-      showStage(false);
-    }
+    cleanupParticipant(payload.id);
     if (state.isHost) {
       await updateDisplayFrameRate();
       await publishStageTopology();
     }
-    removeRemoteAudio(payload.id);
     renderParticipants();
     return;
   }
@@ -1232,7 +1247,11 @@ async function pollEvents() {
       retryDelay = 700;
       for (const event of result.events) {
         state.sequence = Math.max(state.sequence, event.sequence);
-        await handleEvent(event);
+        try {
+          await handleEvent(event);
+        } catch (error) {
+          console.warn(`Unable to handle ${event.type} event`, error);
+        }
       }
       state.sequence = Math.max(state.sequence, result.sequence);
     } catch (error) {
@@ -1259,6 +1278,9 @@ function broadcastMemberState() {
 }
 
 async function startSharing() {
+  if (state.sharingPending || state.display) return;
+  state.sharingPending = true;
+  elements.share.disabled = true;
   try {
     const display = await navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: 60, max: 60 } },
@@ -1274,6 +1296,10 @@ async function startSharing() {
       systemAudio: "include",
       windowAudio: SyncastMedia.getWindowAudioPreference(state.windowAudioMode),
     });
+    if (!state.running) {
+      display.getTracks().forEach((track) => track.stop());
+      return;
+    }
     state.display = display;
     state.stageStream = display;
     const displayTrack = display.getVideoTracks()[0];
@@ -1317,9 +1343,17 @@ async function startSharing() {
     } else if (!display.getAudioTracks().length) {
       showToast("当前标签页没有共享声音，请在选择器中勾选标签页音频");
     }
-    await publishStageTopology();
+    try {
+      await publishStageTopology();
+    } catch (error) {
+      stopSharing();
+      throw error;
+    }
   } catch (error) {
     if (error.name !== "NotAllowedError") showToast("无法开始屏幕共享");
+  } finally {
+    state.sharingPending = false;
+    elements.share.disabled = false;
   }
 }
 
@@ -1327,8 +1361,8 @@ function stopSharing() {
   if (!state.display) return;
   const display = state.display;
   state.display = null;
-  if (state.stageTransport === "server") updateServerBroadcast();
   state.stageExpected = false;
+  if (state.stageTransport === "server") updateServerBroadcast();
   state.stageRebuildState.clear();
   state.autoRelay = { enabled: false, pressureSamples: 0 };
   if (state.topologyMode === "auto") state.topologyEnabled = false;
@@ -1377,19 +1411,28 @@ async function toggleMicrophone() {
   if (!state.microphone?.active) {
     try {
       await acquireMicrophone();
-      state.microphoneMuted = false;
-      const track = state.microphone.getAudioTracks()[0];
-      for (const [peerId, peer] of state.voicePeers) {
-        const transceiver = peer.pc.getTransceivers().find((item) => item.receiver.track.kind === "audio");
-        if (transceiver) {
-          await transceiver.sender.replaceTrack(track);
-          transceiver.direction = "sendrecv";
-          await offerVoice(peerId);
-        }
-      }
     } catch (error) {
       showToast("没有获得麦克风权限");
       return;
+    }
+    if (!state.running) {
+      state.microphone?.getTracks().forEach((track) => track.stop());
+      state.microphone = null;
+      return;
+    }
+    state.microphoneMuted = false;
+    const track = state.microphone.getAudioTracks()[0];
+    for (const [peerId, peer] of state.voicePeers) {
+      const transceiver = peer.pc.getTransceivers().find((item) => item.receiver.track.kind === "audio");
+      if (transceiver) {
+        try {
+          await transceiver.sender.replaceTrack(track);
+          transceiver.direction = "sendrecv";
+          await offerVoice(peerId);
+        } catch (error) {
+          console.warn("Unable to publish microphone to peer", error);
+        }
+      }
     }
   } else {
     state.microphoneMuted = !state.microphoneMuted;
@@ -1445,8 +1488,12 @@ elements.create.addEventListener("click", () => enterRoom("create"));
 elements.form.addEventListener("submit", (event) => { event.preventDefault(); enterRoom("join"); });
 elements.code.addEventListener("input", () => { elements.code.value = elements.code.value.toUpperCase().replace(/[^A-Z2-9]/g, "").slice(0, 6); });
 elements.copy.addEventListener("click", async () => {
-  await navigator.clipboard.writeText(state.roomCode);
-  showToast("房间码已复制");
+  try {
+    await navigator.clipboard.writeText(state.roomCode);
+    showToast("房间码已复制");
+  } catch (error) {
+    showToast("复制失败，请手动复制房间码");
+  }
 });
 elements.share.addEventListener("click", () => state.display ? stopSharing() : startSharing());
 elements.topologyMode.addEventListener("change", async () => {
