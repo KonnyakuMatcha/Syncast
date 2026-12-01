@@ -1273,6 +1273,12 @@ async function handleSignal(payload) {
     if (state.stageChildIds.has(peerId)) await applyStageQuality(peerId, data.quality);
     return;
   }
+  if (data.channel === "reliable-fallback") {
+    if (state.isHost && state.stageTransport === "server" && state.stageReliable) {
+      state.reliableClient?.fallbackToCompatible("有观众浏览器不支持 H.264，已自动切换兼容编码");
+    }
+    return;
+  }
   if (!['voice', 'stage'].includes(data.channel)) return;
   if (state.stageTransport === "server") return;
   if (data.channel === "stage"
@@ -1683,6 +1689,18 @@ for (const event of ["playing", "pause", "loadeddata"]) elements.stageVideo.addE
 elements.sound.addEventListener("click", toggleSharedSound);
 elements.leave.addEventListener("click", leaveRoom);
 elements.fullscreen.addEventListener("click", () => elements.stageVideo.requestFullscreen?.());
+function unlockBlockedMedia() {
+  if (!state.running) return;
+  for (const audio of elements.remoteAudio.querySelectorAll("audio")) {
+    if (audio.paused) audio.play().catch(() => {});
+  }
+  if (!state.isHost && state.stageExpected && elements.stageVideo.paused
+      && (elements.stageVideo.srcObject || elements.stageVideo.src)) {
+    elements.stageVideo.play().catch(() => {});
+  }
+}
+document.addEventListener("pointerdown", unlockBlockedMedia, { capture: true, passive: true });
+document.addEventListener("keydown", unlockBlockedMedia, { capture: true, passive: true });
 window.addEventListener("beforeunload", () => {
   if (state.running) fetch(appPath(`/api/rooms/${state.roomCode}?clientId=${encodeURIComponent(state.clientId)}`), {
     method: "DELETE",

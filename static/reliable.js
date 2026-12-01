@@ -3,6 +3,10 @@
 const RELIABLE_MIME = "video/webm;codecs=vp8,opus";
 const RELIABLE_H264 = "video/mp4;codecs=avc1.4d002a,mp4a.40.2";
 
+function getMediaSourceAPI() {
+  return window.MediaSource || window.ManagedMediaSource || null;
+}
+
 class ByteQueue {
   constructor() {
     this.chunks = [];
@@ -86,9 +90,10 @@ class ReliableBroadcast {
     this.profile = profile;
     this.maxMbps = maxMbps;
     if (!source?.active) return;
+    const MediaSourceAPI = getMediaSourceAPI();
     const types = (this.compatibleCodec ? [RELIABLE_MIME] : [RELIABLE_H264, RELIABLE_MIME]).map((type) => source.getAudioTracks().length
       ? type : type.replace(",mp4a.40.2", "").replace(",opus", ""));
-    const mime = types.find((type) => window.MediaRecorder?.isTypeSupported(type) && window.MediaSource?.isTypeSupported(type));
+    const mime = types.find((type) => window.MediaRecorder?.isTypeSupported(type) && MediaSourceAPI?.isTypeSupported(type));
     if (!mime) throw new Error("此浏览器不支持可靠广播，请使用 Chrome 或选择 WebRTC");
     const serial = this.serial;
     const tracks = source.getTracks().map((track) => track.clone());
@@ -166,6 +171,15 @@ class ReliableBroadcast {
     this.publish(this.source, this.profile, this.maxMbps, true).catch((failure) => this.fail(failure));
   }
 
+  fallbackToCompatible(reason) {
+    if (this.closed || !this.isHost || this.status === "failed" || this.compatibleCodec) return;
+    if (!this.mime?.startsWith("video/mp4")) return;
+    this.compatibleCodec = true;
+    this.encoderFallbacks++;
+    if (reason) showToast(reason);
+    this.publish(this.source, this.profile, this.maxMbps, true).catch((failure) => this.fail(failure));
+  }
+
   upload() {
     while (this.uploading < 4 && this.queue.length && !this.closed && this.status !== "failed") {
       const first = this.queue.shift();
@@ -204,6 +218,8 @@ class ReliableBroadcast {
           } catch (error) {
             if (this.closed || item.serial !== this.serial) return;
             if (error.fatal || attempt === 2) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
+            if (this.closed || item.serial !== this.serial) return;
           }
         }
       })().catch((error) => this.fail(error)).finally(() => { this.uploading--; this.upload(); });
@@ -211,7 +227,7 @@ class ReliableBroadcast {
   }
 
   async watch() {
-    if (!window.MediaSource) {
+    if (!getMediaSourceAPI()) {
       this.fail(new Error("此浏览器不支持可靠广播，请使用 Chrome 或让房主选择 WebRTC"));
       return;
     }
@@ -220,6 +236,8 @@ class ReliableBroadcast {
     while (!this.closed) {
       let reader;
       let idleTimer;
+      let receivedFrame = false;
+      let streamError = false;
       const streamController = new AbortController();
       const resetIdle = () => {
         clearTimeout(idleTimer);
@@ -262,8 +280,9 @@ class ReliableBroadcast {
             const metadata = pending;
             pending = null;
             const payload = buffer.shift(metadata.bytes);
+            receivedFrame = true;
             if (!metadata.bytes) continue;
-            if (metadata.reset) await this.resetPlayer(metadata.mime);
+            if (metadata.reset) await this.resetPlayer(metadata.mime, metadata.generation);
             try {
               await this.append(payload);
             } catch (error) {
@@ -282,6 +301,7 @@ class ReliableBroadcast {
         }
       } catch (error) {
         if (this.closed) return;
+        streamError = true;
         if (error.fatal) {
           this.fail(error);
           return;
@@ -294,29 +314,53 @@ class ReliableBroadcast {
         await reader?.cancel().catch(() => {});
       }
       if (!this.closed) {
+        if (!streamError && receivedFrame) {
+          // Clean 90s server rotation: reconnect immediately so the 2s buffer does not drain.
+          retryDelay = 400;
+          continue;
+        }
         await new Promise((resolve) => setTimeout(resolve, retryDelay));
         retryDelay = Math.min(3000, Math.round(retryDelay * 1.5));
       }
     }
   }
 
-  async resetPlayer(mime) {
+  async resetPlayer(mime, generation = "") {
     if (this.closed) return;
-    if (!MediaSource.isTypeSupported(mime)) {
+    const MediaSourceAPI = getMediaSourceAPI();
+    if (!MediaSourceAPI?.isTypeSupported(mime)) {
+      const canUseVP8 = mime.startsWith("video/mp4")
+        && (MediaSourceAPI?.isTypeSupported(RELIABLE_MIME) || MediaSourceAPI?.isTypeSupported("video/webm;codecs=vp8"));
+      if (canUseVP8 && typeof sendSignal === "function" && state.hostId) {
+        if (this.fallbackGeneration !== generation) {
+          this.fallbackGeneration = generation;
+          this.fallbackRequestedAt = performance.now();
+          sendSignal(state.hostId, { channel: "reliable-fallback", mime });
+          showToast("当前浏览器不支持 H.264，正在请求房主切换兼容编码");
+        }
+        if (performance.now() - (this.fallbackRequestedAt || 0) < 10000) {
+          throw new Error("正在等待房主切换兼容编码");
+        }
+      }
       const error = new Error("此浏览器不支持房主广播编码，请使用 Chrome 或选择 WebRTC");
       error.fatal = true;
       throw error;
     }
     if (this.url) URL.revokeObjectURL(this.url);
-    const mediaSource = new MediaSource();
+    const mediaSource = new MediaSourceAPI();
     this.mediaSource = mediaSource;
     this.url = URL.createObjectURL(mediaSource);
     this.rebuffering = true;
     this.lastTrim = 0;
     this.presented = 0;
+    this.lastPlayTime = 0;
+    this.lastPlayAt = performance.now();
+    this.stalls = 0;
     elements.stageVideo.srcObject = null;
+    if (!window.MediaSource && window.ManagedMediaSource) elements.stageVideo.disableRemotePlayback = true;
     elements.stageVideo.src = this.url;
     elements.stageVideo.muted = !state.sharedSoundEnabled;
+    elements.stageVideo.playbackRate = 1;
     await new Promise((resolve, reject) => {
       if (this.closed) return reject(new Error("广播已关闭"));
       const finish = (error) => {
@@ -349,44 +393,112 @@ class ReliableBroadcast {
     const buffer = this.buffer;
     if (this.closed || !buffer) return;
     const update = (operation) => new Promise((resolve, reject) => {
-      const done = () => { buffer.removeEventListener("error", failed); resolve(); };
-      const failed = () => { buffer.removeEventListener("updateend", done); reject(new Error("广播解码失败")); };
+      const done = () => { buffer.removeEventListener("error", onError); resolve(); };
+      const fail = (error) => {
+        buffer.removeEventListener("updateend", done);
+        buffer.removeEventListener("error", onError);
+        reject(error);
+      };
+      const onError = () => fail(new Error("广播解码失败"));
       buffer.addEventListener("updateend", done, { once: true });
-      buffer.addEventListener("error", failed, { once: true });
-      try { operation(); } catch (error) { failed(); }
+      buffer.addEventListener("error", onError, { once: true });
+      try { operation(); } catch (error) { fail(error); }
     });
-    await update(() => buffer.appendBuffer(payload));
+    try {
+      await update(() => buffer.appendBuffer(payload));
+    } catch (error) {
+      if (error?.name !== "QuotaExceededError" || this.closed || !buffer.buffered.length) throw error;
+      const trimTo = Math.max(buffer.buffered.start(0), elements.stageVideo.currentTime - 2);
+      if (trimTo <= buffer.buffered.start(0)) throw error;
+      await update(() => buffer.remove(0, trimTo));
+      if (this.closed) return;
+      await update(() => buffer.appendBuffer(payload));
+    }
     if (this.closed || !buffer.buffered.length) return;
     const video = elements.stageVideo;
-    const end = buffer.buffered.end(buffer.buffered.length - 1);
-    const start = buffer.buffered.start(buffer.buffered.length - 1);
-    const behind = end - video.currentTime;
-    // Frequent seeks discard good video frames and empty the decoder. Keep
-    // two seconds for recovery; seek only at startup or a severe backlog.
-    if (video.currentTime < start - 0.1 || behind > 8) {
-      video.currentTime = Math.max(start, end - 2);
-      this.seekCount++;
-    }
-    if (this.rebuffering && end - Math.max(start, video.currentTime) >= 2) {
-      if (!video.currentTime || video.currentTime < start) video.currentTime = Math.max(start, end - 2);
-      this.rebuffering = false;
-      // play() may wait for more data. Continue feeding the decoder while it
-      // waits instead of blocking the stream reader on that same data.
-      video.play().catch((error) => {
-        if (error?.name === "NotAllowedError" && !video.muted) {
-          video.muted = true;
-          state.sharedSoundEnabled = false;
-          updateMediaControls();
-          video.play().catch(() => {});
-          showToast("点击“共享声音”开启直播声音");
-        } else {
-          showToast("点击重新连接播放广播");
+    const ranges = buffer.buffered;
+    const lastIndex = ranges.length - 1;
+    const lastStart = ranges.start(lastIndex);
+    const lastEnd = ranges.end(lastIndex);
+    if (this.rebuffering) {
+      const span = lastEnd - lastStart;
+      if (span >= 1.8) {
+        video.currentTime = span <= 3.5 ? lastStart : lastEnd - 2;
+        video.playbackRate = 1;
+        this.rebuffering = false;
+        this.lastPlayTime = video.currentTime;
+        this.lastPlayAt = performance.now();
+        this.stalls = 0;
+        // play() may wait for more data. Continue feeding the decoder while it
+        // waits instead of blocking the stream reader on that same data.
+        video.play().catch((error) => {
+          if (error?.name === "NotAllowedError" && !video.muted) {
+            video.muted = true;
+            state.sharedSoundEnabled = false;
+            updateMediaControls();
+            video.play().catch(() => {});
+            showToast("点击“共享声音”开启直播声音");
+          } else {
+            showToast("点击页面或重新连接播放广播");
+          }
+        });
+      }
+    } else {
+      const ct = video.currentTime;
+      let inRange = -1;
+      for (let i = 0; i < ranges.length; i++) {
+        if (ct >= ranges.start(i) - 0.05 && ct <= ranges.end(i) + 0.05) {
+          inRange = i;
+          break;
         }
-      });
+      }
+      if (inRange >= 0 && inRange < lastIndex && ranges.end(inRange) - ct <= 0.15) {
+        video.currentTime = ranges.start(inRange + 1) + 0.01;
+        this.seekCount++;
+      } else if (inRange < 0) {
+        let nextStart = null;
+        for (let i = 0; i < ranges.length; i++) {
+          if (ranges.start(i) > ct) { nextStart = ranges.start(i); break; }
+        }
+        video.currentTime = (nextStart !== null && lastEnd - nextStart <= 8)
+          ? nextStart + 0.01
+          : Math.max(lastStart, lastEnd - 2);
+        this.seekCount++;
+      }
+      const behind = lastEnd - video.currentTime;
+      if (behind > 8) {
+        video.currentTime = Math.max(lastStart, lastEnd - 2);
+        video.playbackRate = 1;
+        this.seekCount++;
+      } else if (behind > 3.5) {
+        if (video.playbackRate !== 1.06) video.playbackRate = 1.06;
+      } else if (behind <= 2.2) {
+        if (video.playbackRate !== 1) video.playbackRate = 1;
+      }
+      const now = performance.now();
+      if (!video.paused && behind >= 2.5) {
+        if (Math.abs(video.currentTime - (this.lastPlayTime ?? -1)) < 0.01) {
+          if (now - (this.lastPlayAt || now) >= 4000) {
+            this.lastPlayAt = now;
+            this.stalls = (this.stalls || 0) + 1;
+            if (this.stalls >= 2) throw new Error("广播解码器停滞");
+            video.currentTime = Math.max(lastStart, lastEnd - 1.5);
+            this.seekCount++;
+          }
+        } else {
+          this.lastPlayTime = video.currentTime;
+          this.lastPlayAt = now;
+          this.stalls = 0;
+        }
+      } else {
+        this.lastPlayTime = video.currentTime;
+        this.lastPlayAt = now;
+      }
     }
-    if (video.currentTime > 10 && video.currentTime - this.lastTrim >= 2) {
+    const removeEnd = video.currentTime - 8;
+    if (removeEnd > 0 && video.currentTime - this.lastTrim >= 2 && ranges.length && ranges.start(0) < removeEnd) {
       this.lastTrim = video.currentTime;
-      await update(() => buffer.remove(0, video.currentTime - 8));
+      await update(() => buffer.remove(0, removeEnd));
     }
     showStage(true);
     renderConnectionStatus();
@@ -428,6 +540,7 @@ class ReliableBroadcast {
     if (this.recorder?.state === "recording") this.recorder.stop();
     this.capture?.getTracks().forEach((track) => track.stop());
     if (!this.isHost && elements.stageVideo.src === this.url) {
+      elements.stageVideo.playbackRate = 1;
       elements.stageVideo.removeAttribute("src"); elements.stageVideo.load();
     }
     if (this.url) URL.revokeObjectURL(this.url);

@@ -540,6 +540,7 @@ class LiveHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.settimeout(15)
             deadline, authenticate_at = time.monotonic() + 90, 0
+            last_write = time.monotonic()
             while time.monotonic() < deadline:
                 if time.monotonic() >= authenticate_at:
                     try:
@@ -553,12 +554,22 @@ class LiveHandler(BaseHTTPRequestHandler):
                     chunk = room.relay.read(generation, cursor)
                     if chunk is None:
                         room.relay.condition.wait(timeout=1)
-                        continue
+                        chunk = room.relay.read(generation, cursor) if room.relay.active else None
+                if chunk is None:
+                    if time.monotonic() - last_write >= 10:
+                        try:
+                            self.wfile.write(reliable.frame({"generation": generation, "cursor": cursor, "reset": False}))
+                            self.wfile.flush()
+                            last_write = time.monotonic()
+                        except (OSError, TimeoutError):
+                            return
+                    continue
                 metadata, body = chunk
                 generation, cursor = metadata["generation"], metadata["cursor"]
                 try:
                     self.wfile.write(reliable.frame(metadata, body))
                     self.wfile.flush()
+                    last_write = time.monotonic()
                 except (OSError, TimeoutError):
                     return
             return

@@ -191,6 +191,7 @@ async function flushUploads(client) {
     let attempts = 0, connected = false;
     class FakeRoom { on() {} async connect() { connected = true; } async disconnect() {} }
     const sandbox = {
+      setTimeout, clearTimeout,
       MediaStream: class {},
       LivekitClient: { Room: FakeRoom, RoomEvent: {}, Track: { Source: {} } },
       console: { warn() {} },
@@ -210,6 +211,79 @@ async function flushUploads(client) {
     await client.connect();
     assert.equal(attempts, 2);
     assert.ok(connected);
+  }
+
+  // 6. MSE append jumps tiny gaps, uses smooth playbackRate catch-up, and recovers from QuotaExceededError.
+  {
+    const { sandbox } = makeSandbox();
+    const video = sandbox.elements.stageVideo;
+    video.paused = false;
+    video.playbackRate = 1;
+    const viewer = vm.runInContext("new ReliableBroadcast(false)", sandbox);
+    viewer.rebuffering = false;
+    let ranges = [[10.0, 15.1], [15.16, 18.0]];
+    let quotaOnce = true;
+    let removed = [];
+    const listeners = new Map();
+    const fakeBuffer = {
+      get buffered() {
+        return {
+          length: ranges.length,
+          start: (i) => ranges[i][0],
+          end: (i) => ranges[i][1],
+        };
+      },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type); },
+      appendBuffer() {
+        if (quotaOnce) {
+          quotaOnce = false;
+          const err = new Error("quota");
+          err.name = "QuotaExceededError";
+          throw err;
+        }
+        queueMicrotask(() => listeners.get("updateend")?.());
+      },
+      remove(start, end) {
+        removed.push([start, end]);
+        queueMicrotask(() => listeners.get("updateend")?.());
+      },
+    };
+    viewer.buffer = fakeBuffer;
+    video.currentTime = 15.1;
+    await viewer.append(new Uint8Array([1]));
+    assert.equal(removed.length, 1, "QuotaExceededError should trim old buffer and retry in-place");
+    assert.ok(video.currentTime >= 15.16 && video.currentTime < 15.2, "Should jump cleanly over 60ms MSE gap");
+    assert.equal(viewer.seekCount, 1);
+
+    // Gradual backlog (4.5s behind) uses 1.06x smooth catch-up instead of a hard seek.
+    ranges = [[10.0, 20.0]];
+    video.currentTime = 15.5;
+    await viewer.append(new Uint8Array([2]));
+    assert.equal(video.playbackRate, 1.06);
+    assert.equal(viewer.seekCount, 1, "Smooth catch-up must not hard-seek");
+
+    // Once caught up (<= 2.2s behind), playbackRate returns to 1.0.
+    video.currentTime = 18.0;
+    await viewer.append(new Uint8Array([3]));
+    assert.equal(video.playbackRate, 1);
+  }
+
+  // 7. Viewer without H.264 support requests host VP8 fallback instead of immediately giving up.
+  {
+    const signals = [];
+    const { sandbox } = makeSandbox({
+      state: { roomCode: "ROOM", clientId: "guest", hostId: "host", sessionToken: "session", sharedSoundEnabled: true },
+      MediaSource: Object.assign(function MediaSource() {}, {
+        isTypeSupported: (mime) => mime.startsWith("video/webm"),
+      }),
+      sendSignal: (to, data) => signals.push({ to, data }),
+    });
+    const viewer = vm.runInContext("new ReliableBroadcast(false)", sandbox);
+    await assert.rejects(() => viewer.resetPlayer("video/mp4;codecs=avc1.4d002a,mp4a.40.2", "gen-h264"), /兼容编码/);
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].to, "host");
+    assert.equal(signals[0].data.channel, "reliable-fallback");
   }
 
   console.log("reliable broadcast tests passed");

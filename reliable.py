@@ -10,7 +10,7 @@ import re
 import mp4
 
 MAX_SEGMENT = 4 * 1024 * 1024
-MAX_CACHE = 16 * 1024 * 1024
+MAX_CACHE = 24 * 1024 * 1024
 CLUSTER = b"\x1f\x43\xb6\x75\x01\xff\xff\xff\xff\xff\xff\xff"
 MIMES = {"video/webm;codecs=vp8,opus", "video/webm;codecs=vp8",
          "video/mp4;codecs=avc1.4d0028,mp4a.40.2", "video/mp4;codecs=avc1.4d002a,mp4a.40.2",

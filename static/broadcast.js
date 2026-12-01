@@ -29,6 +29,8 @@ class SyncastBroadcast {
     this.microphonePending = Promise.resolve();
     this.remoteVoices = new Map();
     this.desiredQuality = "1080p60";
+    this.reconnectAttempts = 0;
+    this.reconnectTimer = null;
   }
 
   setStatus(status) {
@@ -79,8 +81,8 @@ class SyncastBroadcast {
       } catch (error) {
         console.warn("Unable to set shared media recovery buffer", error);
       }
-      for (const old of this.stream.getTracks().filter((item) => item.kind === track.kind)) this.stream.removeTrack(old);
-      this.stream.addTrack(track.mediaStreamTrack);
+      const kept = this.stream.getTracks().filter((item) => item.kind !== track.kind && item.readyState === "live");
+      this.stream = new MediaStream([...kept, track.mediaStreamTrack]);
       this.onStream(this.stream);
       this.applyQuality();
     });
@@ -93,19 +95,33 @@ class SyncastBroadcast {
         }
         return;
       }
-      this.stream.removeTrack(track.mediaStreamTrack);
-      this.onStream(this.stream);
+      if (this.isHost || participant.identity !== this.hostId) return;
+      const kept = this.stream.getTracks().filter((item) => item !== track.mediaStreamTrack && item.readyState === "live");
+      if (kept.length !== this.stream.getTracks().length) {
+        this.stream = new MediaStream(kept);
+        this.onStream(this.stream);
+      }
     });
     for (const event of [sdk.RoomEvent.ParticipantConnected, sdk.RoomEvent.ParticipantDisconnected,
       sdk.RoomEvent.TrackMuted, sdk.RoomEvent.TrackUnmuted]) {
       room.on(event, () => { if (!this.closed) this.onStatus(this.status); });
     }
     room.on(sdk.RoomEvent.Disconnected, () => {
-      if (this.closed) return;
+      if (this.closed || this.room !== room) return;
       for (const id of this.remoteVoices.keys()) this.onVoice(id, null);
       this.remoteVoices.clear();
       this.stream = new MediaStream();
       this.onStream(this.stream);
+      this.tracks.forEach((track) => track.stop());
+      this.tracks = [];
+      this.source = null;
+      this.microphoneTrack?.stop();
+      this.microphoneTrack = null;
+      this.microphonePublication = null;
+      this.microphoneOriginal = null;
+      this.room = null;
+      this.opening = null;
+      this.scheduleReconnect();
     });
     try {
       await room.connect(credentials.url, credentials.token, { autoSubscribe: true });
@@ -114,7 +130,34 @@ class SyncastBroadcast {
       room.disconnect(false).catch(() => {});
       throw error;
     }
+    this.reconnectAttempts = 0;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     if (this.closed) await room.disconnect(false);
+  }
+
+  scheduleReconnect() {
+    if (this.closed || this.reconnectTimer) return;
+    if (this.reconnectAttempts >= 3) {
+      this.setStatus("failed");
+      return;
+    }
+    this.reconnectAttempts += 1;
+    this.setStatus("reconnecting");
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed) return;
+      const micStream = this.desiredMicrophone ? { getAudioTracks: () => [this.desiredMicrophone] } : null;
+      Promise.all([
+        this.setMicrophone(micStream, Boolean(this.microphoneMuted)),
+        this.isHost
+          ? this.setSource(this.desiredSource, this.desiredProfile, this.desiredBitrate)
+          : this.setQuality(this.desiredQuality),
+      ]).catch((error) => {
+        console.warn("Server broadcast reconnect failed", error);
+        if (!this.closed) this.scheduleReconnect();
+      });
+    }, 1500 * this.reconnectAttempts);
   }
 
   setSource(source, profile = "quality", maxMbps = 20) {
@@ -291,6 +334,8 @@ class SyncastBroadcast {
 
   close() {
     this.closed = true;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     this.tracks.forEach((track) => track.stop());
     this.tracks = [];
     this.microphoneTrack?.stop();
@@ -335,7 +380,7 @@ function updateServerBroadcast() {
         audio.playsInline = true;
         audio.srcObject = new MediaStream([track.mediaStreamTrack]);
         elements.remoteAudio.append(audio);
-        audio.play().catch(() => showToast("点击重新连接以播放通话声音"));
+        audio.play().catch(() => showToast("点击页面以播放通话声音"));
         renderConnectionStatus();
       },
       onStream: (stream) => {
