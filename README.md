@@ -61,7 +61,7 @@ cp .env.example .env
 
 ```dotenv
 SYNCAST_DOMAIN=syncast.example.com
-RTC_STUN_URLS=stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302
+RTC_STUN_URLS=stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478
 ```
 
 Docker Compose V2 构建并启动：

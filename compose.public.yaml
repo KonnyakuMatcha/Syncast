@@ -3,7 +3,7 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      RTC_STUN_URLS: ${RTC_STUN_URLS:-stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302}
+      RTC_STUN_URLS: ${RTC_STUN_URLS:-stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.cloudflare.com:3478}
     networks:
       - syncast
 

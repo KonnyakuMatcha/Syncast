@@ -42,7 +42,7 @@ def _urls_from_env(name: str) -> list[str]:
 
 def build_ice_servers() -> list[dict]:
     """Build a STUN-only ICE configuration so media can never use TURN."""
-    stun_urls = _urls_from_env("RTC_STUN_URLS")
+    stun_urls = [url for url in _urls_from_env("RTC_STUN_URLS") if url.lower().startswith(("stun:", "stuns:"))]
     return [{"urls": stun_urls}] if stun_urls else []
 
 
@@ -280,7 +280,7 @@ class LiveHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "broadcast": {"configured": broadcast.available()},
                 "ice": {
-                    "stun": bool(_urls_from_env("RTC_STUN_URLS")),
+                    "stun": bool(build_ice_servers()),
                     "turn": False,
                 },
             })

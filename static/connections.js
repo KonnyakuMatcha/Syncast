@@ -94,6 +94,16 @@ async function monitorConnections(sampleTime = Date.now()) {
   }
 }
 
+function peerIceHint(peer) {
+  if (!peer || peerTransportConnected(peer) || !peer.iceDiag) return "";
+  const symmetric = [...peer.iceDiag.srflxByUfrag.values()].some((ports) => ports.size >= 2);
+  if (symmetric) return "疑似对称型 NAT";
+  if (peer.iceDiag.gatheringComplete && state.iceServers.length && !peer.iceDiag.srflxByUfrag.size) {
+    return "未获取到 STUN 公网候选";
+  }
+  return "";
+}
+
 function peerProblem(peer) {
   if (peer?.recoveryExhausted) return "连接未恢复";
   if (peer?.progress?.videoStalled) return "画面停滞";
@@ -132,9 +142,17 @@ function renderConnectionStatus() {
       + (state.isHost ? "" : ` · ${Math.round(relay.fps || 0)} 帧\n${elements.stageVideo.videoWidth}×${elements.stageVideo.videoHeight}`);
   }
   const name = (id) => state.participants.get(id)?.name || "成员";
+  const formatDetail = (label, id, problem, peer) => {
+    const hint = state.stageTransport !== "server" && ["连接中", "连接未恢复"].includes(problem) ? peerIceHint(peer) : "";
+    return `${label} · ${name(id)}：${problem}${hint ? `（${hint}）` : ""}`;
+  };
   const details = [];
-  for (const id of voiceProblems) details.push(`语音 · ${name(id)}：${voiceProblem(id)}`);
-  for (const id of stageProblems) details.push(`直播 · ${name(id)}：${peerProblem(state.stagePeers.get(id))}`);
+  for (const id of voiceProblems) details.push(formatDetail("语音", id, voiceProblem(id), state.voicePeers.get(id)));
+  for (const id of stageProblems) details.push(formatDetail("直播", id, peerProblem(state.stagePeers.get(id)), state.stagePeers.get(id)));
+  if (state.stageTransport !== "server" && state.broadcastAvailable
+      && [...state.voicePeers.values(), ...state.stagePeers.values()].some((peer) => peer.recoveryExhausted && peerIceHint(peer))) {
+    details.push(state.isHost ? "可在右上角切换“服务器广播”绕过 NAT 限制" : "若持续无法直连，可让房主切换“服务器广播”");
+  }
   elements.connectionDetails.textContent = details.join("；");
   elements.reconnect.disabled = state.reconnecting;
   elements.reconnect.textContent = state.reconnecting ? "正在重连…" : "重新连接";
@@ -164,6 +182,7 @@ async function reconnectMedia() {
     await Promise.allSettled((affected.length ? affected : all).map(async ({ id, peer, channel }) => {
       clearTimeout(peer.recoveryTimer);
       peer.recoveryTimer = null;
+      peer.recoveryDueAt = 0;
       peer.recoveryAttempts = 0;
       peer.recoveryExhausted = false;
       peer.lastRestartAt = 0;

@@ -113,6 +113,7 @@ const state = {
   topologyPublishing: Promise.resolve(),
   stageSubscriptions: new Map(),
   blockedStageEdges: new Map(),
+  signalQueues: new Map(),
   preferredResolution: DEFAULT_RESOLUTION,
   preferredFrameRate: DEFAULT_FRAME_RATE,
   iceServers: [],
@@ -158,7 +159,11 @@ async function request(path, options = {}) {
     headers: { "Content-Type": "application/json", ...authorization, ...(options.headers || {}) },
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || "请求失败");
+  if (!response.ok) {
+    const error = new Error(data.error || "请求失败");
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
@@ -251,6 +256,7 @@ function startSession(session, name) {
   state.topologyVersion = 0;
   state.topologyNodes.clear();
   state.blockedStageEdges.clear();
+  state.signalQueues.clear();
   state.participants.clear();
   session.participants.forEach((participant) => state.participants.set(participant.id, participant));
   state.memberStates.set(state.clientId, { muted: state.microphoneMuted });
@@ -637,19 +643,52 @@ function updateMediaControls() {
       : "麦克风仅用于通话");
 }
 
+async function postSignalWithRetry(peerId, data, maxAttempts = 1) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (!state.running || !state.participants.has(peerId)) return;
+    try {
+      await request(`/api/rooms/${state.roomCode}/signal`, {
+        method: "POST",
+        body: JSON.stringify({ clientId: state.clientId, to: peerId, data }),
+      });
+      return;
+    } catch (error) {
+      if (!state.running || !state.participants.has(peerId)) return;
+      if (error.status >= 400 && error.status < 500) {
+        console.warn("Signal rejected", error);
+        return;
+      }
+      if (attempt === maxAttempts - 1) {
+        console.warn("Signal failed", error);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+  }
+}
+
 async function sendSignal(peerId, data) {
   if (!state.running) return;
   if (["voice", "voice-ready"].includes(data.channel)) {
     if (state.stageTransport === "server") return;
     data = { ...data, transportVersion: state.transportVersion };
   }
+  const ordered = (data.channel === "voice" || data.channel === "stage")
+    && (Boolean(data.description) || "candidate" in data);
+  const critical = ordered || ["stage-subscribe", "stage-reset", "stage-rebuild", "peer-restart"].includes(data.channel);
+  const attempts = critical ? 3 : 1;
+  if (!ordered) {
+    await postSignalWithRetry(peerId, data, attempts);
+    return;
+  }
+  const key = `${data.channel}:${peerId}`;
+  const previous = state.signalQueues.get(key) || Promise.resolve();
+  const next = previous.catch(() => {}).then(() => postSignalWithRetry(peerId, data, attempts));
+  state.signalQueues.set(key, next);
   try {
-    await request(`/api/rooms/${state.roomCode}/signal`, {
-      method: "POST",
-      body: JSON.stringify({ clientId: state.clientId, to: peerId, data }),
-    });
-  } catch (error) {
-    if (state.participants.has(peerId)) console.warn("Signal failed", error);
+    await next;
+  } finally {
+    if (state.signalQueues.get(key) === next) state.signalQueues.delete(key);
   }
 }
 
@@ -691,21 +730,48 @@ function blockStageEdge(childId, parentId) {
 }
 
 function buildPeer(channel, peerId) {
-  const pc = new RTCPeerConnection({ iceServers: state.iceServers });
+  const pc = new RTCPeerConnection({
+    iceServers: state.iceServers,
+    bundlePolicy: "max-bundle",
+    rtcpMuxPolicy: "require",
+    iceCandidatePoolSize: state.iceServers.length ? 2 : 0,
+  });
   const peer = {
     pc,
     createdAt: Date.now(),
     candidates: [],
+    seenRemoteUfrags: new Set(),
+    iceDiag: { host: false, srflxByUfrag: new Map(), gatheringComplete: false },
     routeChecked: false,
     routeCheckScheduled: false,
     routeCheckAttempts: 0,
     recoveryAttempts: 0,
+    recoveryDueAt: 0,
     makingOffer: false,
     ignoreOffer: false,
+    ignoredOfferUfrag: "",
     lastRestartAt: 0,
   };
   pc.onicecandidate = ({ candidate }) => {
-    if (candidate && !SyncastMedia.isRelayCandidate(candidate)) sendSignal(peerId, { channel, candidate });
+    if (!candidate) {
+      peer.iceDiag.gatheringComplete = true;
+      sendSignal(peerId, { channel, candidate: null, ufrag: SyncastMedia.sdpIceUfrag(pc.localDescription) });
+      renderConnectionStatus();
+      return;
+    }
+    if (SyncastMedia.isRelayCandidate(candidate)) return;
+    const info = SyncastMedia.parseCandidateInfo(candidate);
+    if (info.type === "host") peer.iceDiag.host = true;
+    else if (info.type === "srflx" && info.port) {
+      const ufragKey = info.ufrag || "default";
+      let ports = peer.iceDiag.srflxByUfrag.get(ufragKey);
+      if (!ports) {
+        ports = new Set();
+        peer.iceDiag.srflxByUfrag.set(ufragKey, ports);
+      }
+      ports.add(info.port);
+    }
+    sendSignal(peerId, { channel, candidate });
   };
   const connectionChanged = () => {
     const collection = channel === "voice" ? state.voicePeers : state.stagePeers;
@@ -713,12 +779,16 @@ function buildPeer(channel, peerId) {
     if (peerTransportConnected(peer) && !peer.mediaStalled && !peer.awaitingMedia) {
       clearTimeout(peer.recoveryTimer);
       peer.recoveryTimer = null;
+      peer.recoveryDueAt = 0;
       peer.recoveryAttempts = 0;
       peer.recoveryExhausted = false;
-    } else if (["failed", "disconnected", "connecting"].includes(pc.connectionState)
-        || ["failed", "disconnected"].includes(pc.iceConnectionState)) {
-      schedulePeerRecovery(channel, peerId, peer,
-        pc.connectionState === "failed" || pc.iceConnectionState === "failed" ? 0 : 4000);
+    } else if (pc.connectionState === "failed" || pc.iceConnectionState === "failed") {
+      schedulePeerRecovery(channel, peerId, peer, 0);
+    } else if (pc.connectionState === "disconnected" || pc.iceConnectionState === "disconnected") {
+      schedulePeerRecovery(channel, peerId, peer, 5000);
+    } else if (pc.connectionState === "connecting" || pc.iceConnectionState === "checking") {
+      // Allow enough time for WAN STUN gathering, NAT hole punching, and DTLS.
+      schedulePeerRecovery(channel, peerId, peer, 12000);
     }
     if (pc.connectionState === "connected"
         && channel === "stage"
@@ -738,10 +808,18 @@ function ownsPeerOffer(channel, peerId, peer) {
   return channel === "stage" ? peer.outbound : state.clientId < peerId;
 }
 
-function schedulePeerRecovery(channel, peerId, peer, delay = 4000) {
-  if (!state.running || peer.recoveryTimer || peer.recoveryRunning || peer.retiring || peer.recoveryExhausted) return;
+function schedulePeerRecovery(channel, peerId, peer, delay = 5000) {
+  if (!state.running || peer.recoveryRunning || peer.retiring || peer.recoveryExhausted) return;
+  const dueAt = Date.now() + delay;
+  if (peer.recoveryTimer) {
+    if (dueAt + 250 >= (peer.recoveryDueAt || 0)) return;
+    clearTimeout(peer.recoveryTimer);
+    peer.recoveryTimer = null;
+  }
+  peer.recoveryDueAt = dueAt;
   peer.recoveryTimer = setTimeout(async () => {
     peer.recoveryTimer = null;
+    peer.recoveryDueAt = 0;
     const collection = channel === "voice" ? state.voicePeers : state.stagePeers;
     if (!state.running || collection.get(peerId) !== peer || peer.retiring) return;
     if (peerTransportConnected(peer) && !peer.mediaStalled && !peer.awaitingMedia) return;
@@ -1032,22 +1110,49 @@ async function offerStage(peerId) {
   await offerPeer("stage", peerId, peer);
 }
 
+async function safeAddIceCandidate(peer, candidate) {
+  try {
+    await peer.pc.addIceCandidate(candidate);
+  } catch (error) {
+    if (candidate !== null) console.warn("Unable to add ICE candidate", error);
+  }
+}
+
 async function applyDescription(channel, peerId, description) {
   const peer = channel === "voice"
     ? createVoicePeer(peerId)
     : (state.stagePeers.get(peerId) || createStagePeer(peerId, state.stageChildIds.has(peerId)));
   const p2pDescription = SyncastMedia.stripRelayCandidates(description);
   const remoteDescription = channel === "stage" ? SyncastMedia.enhanceSystemAudio(p2pDescription) : p2pDescription;
+  const incomingUfrag = SyncastMedia.sdpIceUfrag(remoteDescription);
   const collision = description.type === "offer"
     && (peer.makingOffer || peer.pc.signalingState !== "stable");
   peer.ignoreOffer = collision && ownsPeerOffer(channel, peerId, peer);
-  if (peer.ignoreOffer) return;
+  if (peer.ignoreOffer) {
+    peer.ignoredOfferUfrag = incomingUfrag;
+    return;
+  }
+  peer.ignoredOfferUfrag = "";
+  const previousUfrag = SyncastMedia.sdpIceUfrag(peer.pc.remoteDescription);
+  if (previousUfrag && incomingUfrag && previousUfrag !== incomingUfrag) {
+    peer.seenRemoteUfrags.add(previousUfrag);
+  }
   await peer.pc.setRemoteDescription(remoteDescription);
   if (channel === "stage" && description.type === "answer" && peer.outbound) {
     await configureStageAudioSender(peer);
     await applyStageQuality(peerId, state.stageQualities.get(peerId) || DEFAULT_QUALITY);
   }
-  for (const candidate of peer.candidates.splice(0)) await peer.pc.addIceCandidate(candidate);
+  const activeUfrag = SyncastMedia.sdpIceUfrag(peer.pc.remoteDescription) || incomingUfrag;
+  const queued = peer.candidates.splice(0);
+  for (const entry of queued) {
+    const candidate = entry && "candidate" in entry && "ufrag" in entry ? entry.candidate : entry;
+    const ufrag = entry && "ufrag" in entry ? entry.ufrag : SyncastMedia.candidateUfrag(candidate);
+    if (ufrag && activeUfrag && ufrag !== activeUfrag) {
+      if (!peer.seenRemoteUfrags.has(ufrag)) peer.candidates.push({ candidate, ufrag });
+      continue;
+    }
+    await safeAddIceCandidate(peer, candidate);
+  }
   if (description.type === "offer") {
     const createdAnswer = await peer.pc.createAnswer();
     const answer = channel === "stage" ? SyncastMedia.enhanceSystemAudio(createdAnswer) : createdAnswer;
@@ -1058,16 +1163,22 @@ async function applyDescription(channel, peerId, description) {
   if (peer.offerPending) await offerPeer(channel, peerId, peer);
 }
 
-async function applyCandidate(channel, peerId, candidate) {
-  if (SyncastMedia.isRelayCandidate(candidate)) return;
+async function applyCandidate(channel, peerId, candidate, endUfrag = "") {
+  if (candidate && SyncastMedia.isRelayCandidate(candidate)) return;
   const collection = channel === "voice" ? state.voicePeers : state.stagePeers;
   let peer = collection.get(peerId);
   if (!peer) peer = channel === "voice"
     ? createVoicePeer(peerId)
     : createStagePeer(peerId, state.stageChildIds.has(peerId));
-  if (peer.ignoreOffer) return;
-  if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(candidate);
-  else peer.candidates.push(candidate);
+  const ufrag = candidate ? SyncastMedia.candidateUfrag(candidate) : String(endUfrag || "");
+  if (peer.ignoreOffer && (!ufrag || !peer.ignoredOfferUfrag || ufrag === peer.ignoredOfferUfrag)) return;
+  if (ufrag && peer.seenRemoteUfrags.has(ufrag)) return;
+  const activeUfrag = SyncastMedia.sdpIceUfrag(peer.pc.remoteDescription);
+  if (peer.pc.remoteDescription && (!ufrag || !activeUfrag || ufrag === activeUfrag)) {
+    await safeAddIceCandidate(peer, candidate);
+  } else if (peer.candidates.length < 64) {
+    peer.candidates.push({ candidate, ufrag });
+  }
 }
 
 async function handleSignal(payload) {
@@ -1169,7 +1280,7 @@ async function handleSignal(payload) {
       && !state.stageChildIds.has(peerId)) return;
   try {
     if (data.description) await applyDescription(data.channel, peerId, data.description);
-    else if (data.candidate) await applyCandidate(data.channel, peerId, data.candidate);
+    else if ("candidate" in data) await applyCandidate(data.channel, peerId, data.candidate, data.ufrag);
   } catch (error) {
     console.warn(`Unable to apply ${data.channel} signal`, error);
   }
@@ -1183,6 +1294,8 @@ function cleanupParticipant(id) {
   state.stageQualities.delete(id);
   state.stageSubscriptions.delete(id);
   state.blockedStageEdges.delete(id);
+  state.signalQueues.delete(`voice:${id}`);
+  state.signalQueues.delete(`stage:${id}`);
   state.stageChildIds.delete(id);
   state.topologyNodes.delete(id);
   for (const node of state.topologyNodes.values()) {
@@ -1470,6 +1583,7 @@ function closeRoom(message) {
   state.microphone?.getTracks().forEach((track) => track.stop());
   for (const id of [...state.voicePeers.keys()]) closePeer(state.voicePeers, id);
   for (const id of [...state.stagePeers.keys()]) closeStagePeer(id);
+  state.signalQueues.clear();
   showToast(message);
   setTimeout(() => { window.location.href = window.location.pathname; }, 1200);
 }

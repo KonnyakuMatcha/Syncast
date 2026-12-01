@@ -58,6 +58,33 @@
     return { type: description.type, sdp };
   }
 
+  function sdpIceUfrag(description) {
+    const match = description?.sdp?.match(/^a=ice-ufrag:([^\r\n]+)/m);
+    return match ? match[1].trim() : "";
+  }
+
+  function candidateUfrag(candidate) {
+    if (!candidate) return "";
+    if (typeof candidate.usernameFragment === "string" && candidate.usernameFragment) {
+      return candidate.usernameFragment;
+    }
+    const match = String(candidate.candidate || "").match(/\bufrag\s+(\S+)/i);
+    return match ? match[1] : "";
+  }
+
+  function parseCandidateInfo(candidate) {
+    const text = String(candidate?.candidate || "");
+    const typeMatch = text.match(/\btyp\s+(\S+)/i);
+    const tokens = text.replace(/^candidate:/i, "").trim().split(/\s+/);
+    const port = tokens.length >= 6 && /^\d+$/.test(tokens[5]) ? Number(tokens[5]) : 0;
+    return {
+      type: typeMatch ? typeMatch[1].toLowerCase() : "",
+      address: tokens[4] || "",
+      port,
+      ufrag: candidateUfrag(candidate),
+    };
+  }
+
   const api = {
     SYSTEM_AUDIO_BITRATE,
     enhanceSystemAudio,
@@ -65,6 +92,9 @@
     isIsolatedAudioSafe,
     isRelayCandidate,
     stripRelayCandidates,
+    sdpIceUfrag,
+    candidateUfrag,
+    parseCandidateInfo,
   };
   global.SyncastMedia = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

@@ -8,6 +8,9 @@ const {
   isIsolatedAudioSafe,
   isRelayCandidate,
   stripRelayCandidates,
+  sdpIceUfrag,
+  candidateUfrag,
+  parseCandidateInfo,
 } = require("../static/media.js");
 
 const offer = {
@@ -61,5 +64,13 @@ const p2pOnly = stripRelayCandidates({
 });
 assert.match(p2pOnly.sdp, /typ host/);
 assert.doesNotMatch(p2pOnly.sdp, /typ relay/);
+
+assert.equal(sdpIceUfrag({ sdp: "v=0\r\na=ice-ufrag:AbCd12\r\n" }), "AbCd12");
+assert.equal(candidateUfrag({ usernameFragment: "u1", candidate: "candidate:1 1 udp 1 1.2.3.4 5000 typ srflx ufrag u2" }), "u1");
+assert.equal(candidateUfrag({ candidate: "candidate:1 1 udp 1 1.2.3.4 5000 typ srflx ufrag u2" }), "u2");
+assert.deepEqual(
+  parseCandidateInfo({ candidate: "candidate:1 1 udp 1 203.0.113.5 54321 typ srflx raddr 0.0.0.0 rport 0 ufrag AbCd" }),
+  { type: "srflx", address: "203.0.113.5", port: 54321, ufrag: "AbCd" },
+);
 
 console.log("system audio SDP tests passed");

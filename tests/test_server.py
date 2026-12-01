@@ -197,7 +197,7 @@ class LiveServerTests(unittest.TestCase):
 
     def test_ice_configuration_stays_stun_only(self) -> None:
         environment = {
-            "RTC_STUN_URLS": "stun:rtc.example.com:3478",
+            "RTC_STUN_URLS": "stun:rtc.example.com:3478,turn:bad.example.com:3478",
             "RTC_TURN_URLS": "turn:rtc.example.com:3478?transport=udp",
             "RTC_TURN_SECRET": "test-secret",
         }
